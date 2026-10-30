@@ -58,6 +58,7 @@ function App() {
   const workspace = useWorkspace();
   const { dashboard, loops, sources, skills, policies, actions, egress, egressSummary, reminders, health, autonomy, family, scamChecks, contracts } = workspace;
   const [view, setView] = useState('today');
+  const [delegateTab, setDelegateTab] = useState('overview');
   const [showLiveAssistant, setShowLiveAssistant] = useState(false);
   const [showImport, setShowImport] = useState(false);
   const [preview, setPreview] = useState(null);
@@ -279,7 +280,7 @@ function App() {
         {workspace.error && <div className="error-banner">{workspace.error} <button onClick={() => workspace.refresh()}>Retry</button></div>}
         <div className="page-heading"><div><div className="eyebrow">{view === 'today' ? dateLabel(localTime).toUpperCase() : 'THREADLINE WORKSPACE'}</div><h1>{shownTitle}</h1><p>{shownSubtitle}</p></div><div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}><LiveAssistantTrigger onClick={() => setShowLiveAssistant(true)} isActive={showLiveAssistant} /><button className="button button-primary add-button" onClick={openImport}><Plus size={16} /> {health?.demo_mode ? 'Synthetic demo mode' : 'Capture something'}</button></div></div>
         {view === 'today' && <TodayView dashboard={dashboard} loops={openLoops} sources={sources} health={health} loading={workspace.loading} onPreview={runPreview} onImport={openImport} onDemo={loadDemo} busy={busy} onDone={finishLoop} onReminder={x => propose(x, 'create_reminder')} onDraft={x => propose(x, 'draft_reply')} onCalendar={x => propose(x, 'calendar_export')} onNavigate={setView} />}
-        {view === 'delegate' && <SovereignHub setToast={setToast} />}
+        {view === 'delegate' && <SovereignHub key={delegateTab} defaultTab={delegateTab} setToast={setToast} />}
         {view === 'loops' && <LoopsView loops={visibleLoops} filter={filter} setFilter={setFilter} query={query} setQuery={setQuery} onDone={finishLoop} onReminder={x => propose(x, 'create_reminder')} onDraft={x => propose(x, 'draft_reply')} onCalendar={x => propose(x, 'calendar_export')} />}
         {view === 'skills' && <SkillsView skills={skills} refresh={workspace.refresh} setToast={setToast} onRun={skill => runPreview(skill.id, sources.map(s => s.id))} hasSources={sources.length > 0} />}
         {view === 'workflows' && <WorkflowLab apiKeyConfigured={health?.api_key_configured} demoMode={health?.demo_mode} setToast={setToast} />}
@@ -293,7 +294,7 @@ function App() {
     </main>
     {showImport && !health?.demo_mode && <ImportDialog onClose={() => setShowImport(false)} onText={addText} onFiles={addFiles} />}
     {preview && <ScanDialog preview={preview} busy={busy} onClose={() => setPreview(null)} onLocal={() => runScan(false)} onRemote={() => runScan(true)} />}
-    <LiveAssistant isOpen={showLiveAssistant} onClose={() => setShowLiveAssistant(false)} setToast={setToast} onMemoryChange={() => workspace.refresh(true)} />
+    <LiveAssistant isOpen={showLiveAssistant} onClose={() => setShowLiveAssistant(false)} setToast={setToast} onMemoryChange={() => workspace.refresh(true)} onOpenLab={(tab) => { setDelegateTab(tab); setView(tab === 'workflows' ? 'workflows' : 'delegate'); setShowLiveAssistant(false); }} />
     {toast && <div className="toast"><span className="toast-mark"><Check size={14} /></span>{toast}<button onClick={() => setToast('')}><X size={14} /></button></div>}
   </div>;
 }

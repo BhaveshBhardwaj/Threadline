@@ -52,6 +52,11 @@ The suite creates an isolated temporary SQLite database for each test. It does n
 | `delete 'It'` | Deletes only the exactly quoted title. |
 | Open the connector tray with no configured server | Shows 0 verified external MCP servers and lists built-in local tools separately. |
 | Save a monthly walk on day 15, ask when it happens, then say `change 15 to 20` | Updates the same loop to monthly day 20, recalculates the next date, retains evidence, and creates no duplicate. |
+| Follow with `change it to every 22nd` | Edits that same loop using conversation context; it does not create a second loop. |
+| Two monthly commitments match `change 15 to 20` | Asks which item to change and leaves both records untouched. |
+| Open Live Assistant tools | Lists registered local tools and only MCP tools from enabled, handshaken servers; every run requires an approval checkbox and the API enforces confirmation for writes and external calls. |
+| Open Agent Lab menu and choose `Capture a new skill` | Navigates directly to the Apprenticeship capture screen; workflow, connector, device, autonomy, preference, synthesizer, world model, and audit modules are also listed. |
+| Run `memory.open_loops` from tool runner | Returns a local tool receipt; running `skill.scan_local` without backend confirmation returns HTTP 428. |
 
 ## What this does not prove
 
@@ -61,4 +66,4 @@ The running Vite app shell and its `/api/health` proxy receive HTTP 200. The aut
 
 ## Current run
 
-Iteration 26 ran all 16 isolated acceptance test methods, including the conversation replay for monthly schedule edits. Iteration 25 ran the 15 earlier acceptance test methods and rebuilt the frontend; Iteration 23 also ran the 20-case workflow benchmark and 8-case adversarial workflow suite. See [the iteration reports](iterations/) for results and verification boundaries.
+Iteration 27 ran all 18 isolated acceptance test methods and rebuilt the frontend. Iteration 26 ran the earlier 16 acceptance methods; Iteration 23 also ran the 20-case workflow benchmark and 8-case adversarial workflow suite. See [the iteration reports](iterations/) for results and verification boundaries.

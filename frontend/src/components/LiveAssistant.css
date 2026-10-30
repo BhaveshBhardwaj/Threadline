@@ -16,6 +16,18 @@
   transition: all 0.2s ease;
 }
 
+.live-agent-menu{position:absolute;top:58px;right:62px;z-index:35;width:min(270px,calc(100% - 28px));padding:9px;border:1px solid #344738;border-radius:9px;background:#18221b;box-shadow:0 14px 35px rgba(0,0,0,.38)}
+.live-agent-menu strong{display:block;padding:6px 8px;color:#93b596;font:600 8px var(--mono);letter-spacing:.7px}
+.live-agent-menu button{width:100%;display:flex;justify-content:space-between;align-items:center;padding:9px 8px;border:0;border-radius:6px;background:transparent;color:#e4eee3;text-align:left;font-size:10px;cursor:pointer}
+.live-agent-menu button:hover{background:#26372a}
+.live-tool-runner{display:grid;gap:7px;margin-top:10px;padding:9px;border:1px solid #2b3a2e;border-radius:7px;background:#141e17}
+.live-tool-runner>label:first-child{color:#91ae95;font:600 8px var(--mono);letter-spacing:.4px}
+.live-tool-runner select,.live-tool-runner textarea{width:100%;border:1px solid #354638;border-radius:5px;background:#0e1510;color:#e4eee3;padding:7px;font:9px var(--mono)}
+.live-tool-runner small{color:#8b9c8c;font-size:8px;line-height:1.5}
+.live-tool-runner textarea{resize:vertical;min-height:56px}
+.live-tool-consent{display:flex;gap:6px;align-items:flex-start;color:#a9b8aa;font-size:8px;line-height:1.4}
+.live-tool-consent input{margin:1px 0 0}
+
 .live-trigger-pill:hover {
   transform: translateY(-1px);
   background: linear-gradient(135deg, #2d5b3d 0%, #1f422a 100%);

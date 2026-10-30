@@ -389,6 +389,36 @@ class ThreadlineAcceptanceTests(unittest.TestCase):
         self.assertEqual(loops[0]["due_at"], result["due_at"])
         self.assertIn("change 15 to 20", loops[0]["evidence"][-1]["quote"].casefold())
 
+        # Follow-up edits using "it" and a recurrence phrase keep targeting the same loop.
+        second_change = self.post_chat("change it to every 22nd", offer["session_id"])
+        self.assertEqual(second_change["action_executed"]["type"], "loop_updated")
+        self.assertEqual(second_change["action_executed"]["loop_id"], original["loop_id"])
+        self.assertEqual(second_change["action_executed"]["recurrence_rule"], "FREQ=MONTHLY;BYMONTHDAY=22")
+        self.assertEqual(len(self.client.get("/api/loops?status=open").json()), 1)
+
+    def test_ambiguous_change_is_clarified_and_never_becomes_a_new_loop(self):
+        with db.connect() as con:
+            for loop_id, title in [("walk-15", "Go on walk"), ("meeting-15", "Team meeting")]:
+                con.execute(
+                    "INSERT INTO loops(id,title,detail,kind,status,due_at,confidence,evidence,created_at,updated_at,recurrence_rule) "
+                    "VALUES(?,?,?,'appointment','open','2026-11-15',0.9,'[]','2026-10-30','2026-10-30','FREQ=MONTHLY;BYMONTHDAY=15')",
+                    (loop_id, title, "Repeats monthly on day 15."),
+                )
+        result = self.post_chat("change 15 to 20", request_id="ambiguous-change-001")
+        self.assertEqual(result["action_executed"]["type"], "loop_update_needs_detail")
+        self.assertEqual(len(self.client.get("/api/loops?status=open").json()), 2)
+
+    def test_universal_tool_runner_requires_user_approval_for_mutating_local_tools(self):
+        read = self.client.post("/api/connectors/call_tool", json={
+            "tool_name": "memory.open_loops", "args": {}, "source_caller": "live_assistant", "confirmed": True,
+        })
+        self.assertEqual(read.status_code, 200, read.text)
+        write_without_confirmation = self.client.post("/api/connectors/call_tool", json={
+            "tool_name": "skill.scan_local", "args": {"skill_id": "commitment-scan"},
+            "source_caller": "live_assistant", "confirmed": False,
+        })
+        self.assertEqual(write_without_confirmation.status_code, 428)
+
     def test_quoted_pronoun_title_can_be_deleted_without_weakening_ambiguous_delete_safety(self):
         with db.connect() as con:
             con.execute(

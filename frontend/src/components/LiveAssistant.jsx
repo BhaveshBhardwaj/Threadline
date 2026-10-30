@@ -43,7 +43,7 @@ const WELCOME_MESSAGE = {
   model: 'Threadline Local Assistant',
 };
 
-export function LiveAssistant({ isOpen, onClose, setToast, onMemoryChange }) {
+export function LiveAssistant({ isOpen, onClose, setToast, onMemoryChange, onOpenLab }) {
   const [messages, setMessages] = useState([WELCOME_MESSAGE]);
   const [sessionId, setSessionId] = useState(() => { try { return localStorage.getItem('threadline.live.sessionId'); } catch { return null; } });
   const sessionRef = useRef(sessionId);
@@ -62,8 +62,14 @@ export function LiveAssistant({ isOpen, onClose, setToast, onMemoryChange }) {
   const [externalApprovals, setExternalApprovals] = useState({});
   const [externalBusyIndex, setExternalBusyIndex] = useState(null);
   const [showConnectors, setShowConnectors] = useState(false);
+  const [showAgentMenu, setShowAgentMenu] = useState(false);
   const [connectors, setConnectors] = useState([]);
   const [allTools, setAllTools] = useState([]);
+  const [selectedToolName, setSelectedToolName] = useState('');
+  const [selectedToolConnectorId, setSelectedToolConnectorId] = useState(null);
+  const [toolArgsText, setToolArgsText] = useState('{}');
+  const [toolConsent, setToolConsent] = useState(false);
+  const [toolBusy, setToolBusy] = useState(false);
   const [suggestions, setSuggestions] = useState([
     'When is my next walk?',
     'Show my open commitments',
@@ -80,7 +86,11 @@ export function LiveAssistant({ isOpen, onClose, setToast, onMemoryChange }) {
   useEffect(() => {
     if (isOpen) {
       api('/connectors/').then(setConnectors).catch(() => []);
-      api('/connectors/all_tools').then((d) => setAllTools(d.tools || [])).catch(() => []);
+      api('/connectors/all_tools').then((d) => {
+        const tools = d.tools || [];
+        setAllTools(tools);
+        setSelectedToolName(current => current || tools.find(tool => tool.category === 'built_in')?.name || tools[0]?.name || '');
+      }).catch(() => []);
       let cancelled = false;
       const restore = async () => {
         setRestoringChat(true);
@@ -280,7 +290,7 @@ export function LiveAssistant({ isOpen, onClose, setToast, onMemoryChange }) {
       setMessages((prev) => [...prev, assistantMsg]);
       if (res.session_id) sessionRef.current = res.session_id;
       api('/live/sessions').then(setSessions).catch(() => {});
-      if (['loop_created', 'loop_deleted'].includes(res.action_executed?.type)) onMemoryChange?.();
+      if (['loop_created', 'loop_updated', 'loop_deleted'].includes(res.action_executed?.type)) onMemoryChange?.();
       if (res.suggestions?.length > 0) {
         setSuggestions(res.suggestions);
       }
@@ -351,6 +361,38 @@ export function LiveAssistant({ isOpen, onClose, setToast, onMemoryChange }) {
     }
   };
 
+  const runSelectedTool = async () => {
+    const tool = allTools.find(item => item.name === selectedToolName && (item.connector_id || null) === selectedToolConnectorId);
+    if (!tool || !toolConsent || toolBusy) return;
+    let args;
+    try { args = JSON.parse(toolArgsText || '{}'); }
+    catch { setToast('Tool arguments must be valid JSON.'); return; }
+    if (!args || typeof args !== 'object' || Array.isArray(args)) { setToast('Tool arguments must be a JSON object.'); return; }
+    setToolBusy(true);
+    try {
+      const result = await post('/connectors/call_tool', {
+        tool_name: tool.name,
+        connector_id: selectedToolConnectorId || null,
+        args,
+        source_caller: 'live_assistant',
+        confirmed: true,
+      });
+      const summary = result.success === false
+        ? `Tool ${tool.name} returned an error.`
+        : `Ran ${tool.name} ${tool.category === 'mcp_connector' ? `through ${tool.connector_name}` : 'locally'}.`;
+      setMessages(current => [...current, { role: 'assistant', content: summary, model: 'Threadline Tool Runtime', action_executed: { type: 'tool_executed', tool_name: tool.name, connector: tool.connector_name, output: result } }]);
+      if (tool.name.startsWith('memory.') || tool.side_effects !== 'read') onMemoryChange?.();
+      setToolConsent(false);
+    } catch (error) {
+      setMessages(current => [...current, { role: 'assistant', content: `Tool call was not completed: ${error.message}`, model: 'Threadline Tool Runtime' }]);
+    } finally { setToolBusy(false); }
+  };
+
+  const openAgentLab = (tab) => {
+    setShowAgentMenu(false);
+    onOpenLab?.(tab);
+  };
+
   const copyToClipboard = (text, id) => {
     navigator.clipboard?.writeText(text);
     setCopiedId(id);
@@ -374,9 +416,13 @@ export function LiveAssistant({ isOpen, onClose, setToast, onMemoryChange }) {
             </div>
           </div>
           <div className="live-header-actions">
+            <button className={`live-icon-btn ${showAgentMenu ? 'active' : ''}`} title="Agent Lab modules" onClick={() => setShowAgentMenu(value => !value)}>
+              <Layers size={15} />
+              <ChevronDown size={10} />
+            </button>
             <button
               className={`live-icon-btn ${showConnectors ? 'active' : ''}`}
-              title={showConnectors ? 'Hide connected tools' : 'View connected MCP servers & tools'}
+              title={showConnectors ? 'Hide available tools' : 'Browse and run local and connected tools'}
               onClick={() => setShowConnectors(!showConnectors)}
             >
               <Link2 size={15} />
@@ -413,6 +459,25 @@ export function LiveAssistant({ isOpen, onClose, setToast, onMemoryChange }) {
           </div>
         </header>
 
+        {showAgentMenu && (
+          <div className="live-agent-menu">
+            <strong>AGENT LAB</strong>
+            {[
+              ['Capture a new skill', 'apprenticeship'],
+              ['Workflows and simulations', 'workflows'],
+              ['Connected tools and MCP', 'connectors'],
+              ['Computer-use agent', 'device'],
+              ['Earned autonomy and policies', 'conformal'],
+              ['Preferences and review questions', 'preferences'],
+              ['Tool synthesizer', 'synthesizer'],
+              ['World model and experiments', 'world_model'],
+              ['Dreams, proofs, and audits', 'dreams'],
+            ].map(([label, tab]) => (
+              <button key={tab} onClick={() => openAgentLab(tab)}><span>{label}</span><ArrowRight size={12} /></button>
+            ))}
+          </div>
+        )}
+
         {showHistory && (
           <div className="chat-history-popover">
             <div className="chat-history-title">Saved conversations</div>
@@ -441,29 +506,16 @@ export function LiveAssistant({ isOpen, onClose, setToast, onMemoryChange }) {
                 No external MCP server has completed a handshake yet. Threadline's built-in local tools still work; configure a real server in Delegate &gt; Connectors to add external apps. Example connector cards are not live integrations.
               </div>
             )}
-            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', maxHeight: 85, overflowY: 'auto' }}>
-              {allTools.filter((t) => t.category === 'mcp_connector' && t.enabled && t.annotations?.readOnlyHint === true).map((t) => (
-                <button
-                  key={t.name}
-                  onClick={() => handleSendMessage(`Run ${t.name}`)}
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 4,
-                    padding: '3px 8px',
-                    borderRadius: 12,
-                    border: '1px solid #26382a',
-                    background: '#18241c',
-                    color: '#b2ccb6',
-                    font: '9px var(--mono)',
-                    cursor: 'pointer',
-                  }}
-                  title={t.description}
-                >
-                  <Zap size={10} color="#7ccf88" />
-                  <span>{t.name}</span>
-                </button>
-              ))}
+            <div className="live-tool-runner">
+              <label htmlFor="live-tool-select">SELECT A VERIFIED LOCAL OR MCP TOOL</label>
+              <select id="live-tool-select" value={selectedToolConnectorId ? `${selectedToolConnectorId}::${selectedToolName}` : selectedToolName} onChange={event => { const [connectorId, ...nameParts] = event.target.value.includes('::') ? event.target.value.split('::') : ['', event.target.value]; setSelectedToolConnectorId(connectorId || null); setSelectedToolName(nameParts.join('::')); setToolConsent(false); }}>
+                <optgroup label="Built-in Threadline tools">{allTools.filter(tool => tool.category === 'built_in' && tool.enabled).map(tool => <option key={tool.name} value={tool.name}>{tool.name}</option>)}</optgroup>
+                {allTools.some(tool => tool.category === 'mcp_connector' && tool.enabled) && <optgroup label="Handshaken MCP tools">{allTools.filter(tool => tool.category === 'mcp_connector' && tool.enabled).map(tool => <option key={`${tool.connector_id}:${tool.name}`} value={`${tool.connector_id}::${tool.name}`}>{tool.name} · {tool.connector_name}</option>)}</optgroup>}
+              </select>
+              {allTools.find(tool => tool.name === selectedToolName && (tool.connector_id || null) === selectedToolConnectorId) && <small>{allTools.find(tool => tool.name === selectedToolName && (tool.connector_id || null) === selectedToolConnectorId).description} · {allTools.find(tool => tool.name === selectedToolName && (tool.connector_id || null) === selectedToolConnectorId).side_effects} · {allTools.find(tool => tool.name === selectedToolName && (tool.connector_id || null) === selectedToolConnectorId).risk} risk</small>}
+              <textarea aria-label="Tool arguments JSON" value={toolArgsText} onChange={event => setToolArgsText(event.target.value)} rows={3} spellCheck="false" />
+              <label className="live-tool-consent"><input type="checkbox" checked={toolConsent} onChange={event => setToolConsent(event.target.checked)} />I reviewed the tool and arguments. I approve this run and any MCP data disclosure.</label>
+              <button className="button button-primary" disabled={!selectedToolName || !toolConsent || toolBusy} onClick={runSelectedTool}>{toolBusy ? 'Running…' : 'Verify and run tool'}</button>
             </div>
           </div>
         )}

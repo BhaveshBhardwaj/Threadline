@@ -346,16 +346,38 @@ def _handle_loop_list_question(user_text: str) -> dict[str, Any] | None:
 
 
 def _handle_loop_schedule_update(user_text: str, session_id: str | None) -> dict[str, Any] | None:
-    """Apply a clear monthly-date correction to the loop discussed in this chat."""
-    match = re.search(
-        r"\b(?:change|move|shift|update|set)\s+(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)?\s+"
-        r"(?:to|into)\s+(\d{1,2})(?:st|nd|rd|th)?\b", user_text.casefold()
-    )
-    if not match:
+    """Update an existing loop from chat; never let an edit fall through to capture."""
+    lower = re.sub(r"\s+", " ", user_text.casefold()).strip()
+    if not re.search(r"\b(change|edit|update|move|shift|reschedule|make)\b", lower):
         return None
-    old_day, new_day = map(int, match.groups())
-    if not (1 <= old_day <= 31 and 1 <= new_day <= 31):
-        return {"type": "loop_update_needs_detail", "message": "Month days must be between 1 and 31. I did not change your schedule."}
+
+    day_pair = re.search(
+        r"\b(?:change|move|shift|update|set)\s+(?:it\s+from\s+|the\s+)?(\d{1,2})(?:st|nd|rd|th)?\s+(?:to|into)\s+(\d{1,2})(?:st|nd|rd|th)?\b", lower
+    )
+    new_day_match = re.search(
+        r"\b(?:to|on|every(?:\s+month)?\s+on|every|each)\s+(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)?\b", lower
+    )
+    weekday_match = re.search(
+        r"\b(?:every\s+week\s+on|every|each|on)\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b", lower
+    )
+    old_day = int(day_pair.group(1)) if day_pair else None
+    new_day = int(day_pair.group(2)) if day_pair else int(new_day_match.group(1)) if new_day_match else None
+    iso_date = re.search(r"\b(20\d{2})-(\d{2})-(\d{2})\b", lower)
+    if new_day is not None and not 1 <= new_day <= 31:
+        return {"type": "loop_update_needs_detail", "message": "Month days must be between 1 and 31. Nothing was changed."}
+    if new_day is None and not weekday_match and not iso_date:
+        if re.search(r"\b(it|that|this|my walk|my plan|the date|the day)\b", lower):
+            return {"type": "loop_update_needs_detail", "message": "Tell me the new date or recurrence for the existing item. I did not create a new loop."}
+        return None
+
+    requested_date = None
+    if iso_date:
+        try:
+            requested_date = date(*(int(part) for part in iso_date.groups()))
+        except ValueError:
+            return {"type": "loop_update_needs_detail", "message": "That date is invalid; nothing was changed."}
+        if requested_date < date.today():
+            return {"type": "loop_update_needs_detail", "message": "That date is in the past; nothing was changed."}
 
     with connect() as db:
         candidate_ids: list[str] = []
@@ -370,37 +392,56 @@ def _handle_loop_schedule_update(user_text: str, session_id: str | None) -> dict
                 if action.get("type") == "memory_schedule_lookup":
                     candidate_ids = [item["id"] for item in action.get("matches", []) if item.get("id")]
                     break
-        rows = db.execute(
-            "SELECT id,title,detail,due_at,recurrence_rule,evidence FROM loops WHERE status='open' "
-            "AND recurrence_rule LIKE ? ORDER BY updated_at DESC",
-            (f"FREQ=MONTHLY;BYMONTHDAY={old_day}",),
-        ).fetchall()
+        rows = db.execute("SELECT id,title,detail,due_at,recurrence_rule,evidence FROM loops WHERE status='open' ORDER BY updated_at DESC").fetchall()
         if candidate_ids:
             scoped = [row for row in rows if row["id"] in candidate_ids]
             if scoped:
                 rows = scoped
+        stop_words = {"change", "edit", "update", "move", "shift", "reschedule", "make", "from", "into", "every", "each", "month", "weekly", "week", "monthly", "the", "this", "that", "with", "date", "day", "please", "schedule", "commitment", "event", "plan", "task", "my", "for"}
+        terms = [word for word in re.findall(r"[a-z]{3,}", lower) if word not in stop_words]
+        if terms:
+            named = [row for row in rows if any(term in (row["title"] + " " + row["detail"] + " " + row["evidence"]).casefold() for term in terms)]
+            rows = named
+        if old_day is not None:
+            rows = [row for row in rows if row["recurrence_rule"] == "FREQ=MONTHLY;BYMONTHDAY={}".format(old_day)]
         if len(rows) != 1:
             if rows:
                 titles = ", ".join(row["title"] for row in rows)
                 return {"type": "loop_update_needs_detail", "matches": [dict(row) for row in rows],
-                        "message": f"I found more than one monthly schedule on day {old_day} ({titles}). Tell me which one to change; nothing was updated."}
-            return {"type": "loop_update_not_found", "message": f"I couldn't find an open monthly commitment on day {old_day}. Nothing was updated."}
+                        "message": "I found more than one matching commitment ({0}). Tell me which one to change; nothing was updated.".format(titles)}
+            return {"type": "loop_update_not_found", "message": "I couldn't match that edit to an open commitment. Tell me which saved item to change; I did not create a new loop."}
 
         row = rows[0]
-        due_date = _next_month_day(new_day, date.today())
-        rule = f"FREQ=MONTHLY;BYMONTHDAY={new_day}"
+        today = date.today()
+        if new_day is not None and (not row["recurrence_rule"] or row["recurrence_rule"].startswith("FREQ=MONTHLY;")):
+            due_date = _next_month_day(new_day, today)
+            rule = "FREQ=MONTHLY;BYMONTHDAY={}".format(new_day)
+            detail = "Repeats monthly on day {}.".format(new_day)
+        elif weekday_match:
+            weekday = weekday_match.group(1)
+            weekday_index = {name.casefold(): index for index, name in enumerate(calendar.day_name)}[weekday]
+            due_date = today + timedelta(days=(weekday_index - today.weekday()) % 7)
+            rule = "FREQ=WEEKLY;BYDAY={}".format(weekday[:2].upper())
+            detail = "Repeats every {}.".format(weekday.title())
+        else:
+            due_date = requested_date or date(today.year, today.month, min(new_day, calendar.monthrange(today.year, today.month)[1]))
+            if due_date < today:
+                due_date = _next_month_day(new_day, today)
+            rule = None
+            detail = "Updated at the user's request."
         evidence = json_value(row["evidence"], []) or []
         evidence.append({"source": "Live Assistant", "quote": user_text})
+        due_label = due_date.isoformat()
         db.execute(
             "UPDATE loops SET due_at=?,recurrence_rule=?,detail=?,evidence=?,updated_at=? WHERE id=?",
-            (due_date.isoformat(), rule, f"Repeats monthly on day {new_day}. Updated at the user's request.",
+            (due_label, rule, detail,
              json.dumps(evidence, ensure_ascii=False), now_iso(), row["id"]),
         )
         db.execute("INSERT INTO activity(id,event_type,detail,created_at) VALUES(?,?,?,?)",
-                   (str(uuid4()), "loop_updated", f"Updated schedule: {row['title']} to monthly day {new_day}", now_iso()))
+                   (str(uuid4()), "loop_updated", "Updated schedule: {} to {}".format(row["title"], due_label), now_iso()))
 
-    return {"type": "loop_updated", "loop_id": row["id"], "title": row["title"], "due_at": due_date.isoformat(),
-            "recurrence_rule": rule, "message": f"Updated '{row['title']}' to the {new_day}{'th' if new_day not in (1,2,3,21,22,23,31) else {1:'st',2:'nd',3:'rd',21:'st',22:'nd',23:'rd',31:'st'}[new_day]} of every month. Next occurrence: {due_date.isoformat()}."}
+    return {"type": "loop_updated", "loop_id": row["id"], "title": row["title"], "due_at": due_label,
+            "recurrence_rule": rule, "message": "Updated '{}'. Next date: {}.".format(row["title"], due_label)}
 
 
 def _handle_schedule_question(user_text: str, session_id: str | None) -> dict[str, Any] | None:

@@ -126,6 +126,7 @@ Quiet-hours precommitments use `GET/POST/DELETE /api/contracts`; supported rule 
 | 24 | Contextual save and monthly walk intent repair | Prompt tests reproduce the pasted conversation; contextual confirmation captures “Go on walk” monthly on day 9, preserves the original quote, prevents duplicate “It”, exact quoted-title deletion works, and “When is my next walk?” reads memory. An approved workflow compile request returned an invalid DAG and was not saved. | [Iteration 24](iterations/iteration-24.md) |
 | 25 | Short affirmative turns and truthful MCP status | “Yes”, “yes do it”, and “do it” save only after an explicit assistant invitation; connector UI separates 9 local tools from 0 verified external MCP servers and marks 6 seeded cards as examples | [Iteration 25](iterations/iteration-25.md) |
 | 26 | Conversational recurrence edits | A date-change follow-up such as “change 15 to 20” updates the uniquely matched open monthly loop, keeps its identity and evidence, recalculates the next occurrence, and refuses ambiguous matches | [Iteration 26](iterations/iteration-26.md) |
+| 27 | Live Assistant tool and Agent Lab access; general safe loop edits | Assistant dropdown exposes all registered local tools and handshaken MCP tools with explicit run approval; Agent Lab modules are directly reachable; recurrence and date edits update an existing unique loop, while ambiguous edits ask for clarification | [Iteration 27](iterations/iteration-27.md) |
 
 ## 7. Known limits and next work
 
