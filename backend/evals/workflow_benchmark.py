@@ -55,6 +55,21 @@ def run_benchmarks():
         else:
             source_id = src["id"]
 
+        # The output-verification case below checks a real, non-empty memory
+        # result. Seed one isolated synthetic loop when the benchmark database
+        # has no open items; otherwise an empty list is correctly rejected by
+        # verify.check_output and makes the harness report a false failure.
+        has_open_loop = db.execute("SELECT 1 FROM loops WHERE status='open' LIMIT 1").fetchone()
+        if not has_open_loop:
+            db.execute(
+                "INSERT INTO loops(id,title,detail,kind,status,due_at,confidence,evidence,created_at,updated_at,source_id) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                ("bench_loop_" + uuid4().hex[:8], "Synthetic benchmark commitment",
+                 "A synthetic open item used by workflow verification tests.", "task", "open", None, 0.9,
+                 json.dumps([{"source_id": source_id, "quote": "Synthetic benchmark commitment."}]),
+                 now_iso(), now_iso(), source_id),
+            )
+
     # 1. Builtin Commitment Scan
     t0 = time.monotonic()
     spec1 = WorkflowSpec(

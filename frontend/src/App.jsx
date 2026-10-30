@@ -10,7 +10,7 @@ import { WorkflowLab } from './components/WorkflowLab';
 const nav = [
   { id: 'today', label: 'Today', icon: LayoutDashboard },
   { id: 'live', label: 'Live Assistant', icon: Sparkles, badge: 'LIVE VOICE' },
-  { id: 'delegate', label: 'Sovereign OS (AGI)', icon: Cpu, badge: '5 PILLARS' },
+  { id: 'delegate', label: 'Agent Lab', icon: Cpu, badge: 'PROTOTYPES' },
   { id: 'workflows', label: 'Agent workflows', icon: GitBranch },
   { id: 'loops', label: 'Open loops', icon: Inbox },
   { id: 'skills', label: 'Skills', icon: WandSparkles },
@@ -70,9 +70,34 @@ function App() {
   const [weekSimulation, setWeekSimulation] = useState(null);
   const [simulationBusy, setSimulationBusy] = useState(false);
   const [localTime, setLocalTime] = useState(new Date());
+  const [installPrompt, setInstallPrompt] = useState(null);
+  const [isInstalled, setIsInstalled] = useState(false);
 
   useEffect(() => { const id = setInterval(() => setLocalTime(new Date()), 60000); return () => clearInterval(id); }, []);
   useEffect(() => { if (!toast) return; const id = setTimeout(() => setToast(''), 3500); return () => clearTimeout(id); }, [toast]);
+  useEffect(() => {
+    const standalone = window.matchMedia?.('(display-mode: standalone)').matches || window.navigator.standalone === true;
+    setIsInstalled(!!standalone);
+    const onPrompt = event => { event.preventDefault(); setInstallPrompt(event); };
+    const onInstalled = () => { setIsInstalled(true); setInstallPrompt(null); setToast('Threadline app installed.'); };
+    window.addEventListener('beforeinstallprompt', onPrompt);
+    window.addEventListener('appinstalled', onInstalled);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', onPrompt);
+      window.removeEventListener('appinstalled', onInstalled);
+    };
+  }, []);
+
+  const installThreadline = async () => {
+    if (!installPrompt) {
+      setToast('Use your browser menu and choose “Install app” or “Add to Home Screen”.');
+      return;
+    }
+    await installPrompt.prompt();
+    const choice = await installPrompt.userChoice;
+    if (choice?.outcome === 'accepted') setToast('Threadline is installing.');
+    setInstallPrompt(null);
+  };
 
   const openImport = () => {
     if (health?.demo_mode) { setToast('This hosted demo accepts synthetic sample data only.'); return; }
@@ -231,7 +256,7 @@ function App() {
     catch (e) { setToast(e.message); }
   };
 
-  const shownTitle = { today: 'Your day, unknotted.', delegate: 'The Sovereign Delegate · AGI Operating System', loops: 'Nothing slips the thread.', skills: 'Make the routine reusable.', workflows: 'Give a task its own workflow.', permissions: 'You set the boundaries.', commitments: 'Your rules, before the moment.', scam: 'Pause. Verify. Then decide.', sources: 'Your information, your call.', privacy: 'See what leaves. See what changes.' }[view];
+  const shownTitle = { today: 'Your day, unknotted.', delegate: 'Threadline Agent Lab · Local prototypes', loops: 'Nothing slips the thread.', skills: 'Make the routine reusable.', workflows: 'Give a task its own workflow.', permissions: 'You set the boundaries.', commitments: 'Your rules, before the moment.', scam: 'Pause. Verify. Then decide.', sources: 'Your information, your call.', privacy: 'See what leaves. See what changes.' }[view];
   const shownSubtitle = { today: "A clear view of what's next, what's waiting, and what you said you'd do.", delegate: 'Universal OS perception across all native apps, provable conformal risk control (α ≤ 0.02), online Bayesian preference model, autonomous tool synthesis, and 7-day causal horizon rehearsals.', loops: 'A living memory of commitments, each tied back to where it came from.', skills: 'Give Threadline a repeatable way to handle the things you do all the time.', workflows: 'Describe a task. Review the generated plan. Approve each local run.', permissions: 'Threadline earns a recommendation. You decide when it gets more room to act.', commitments: 'Compile a plain-language boundary into a rule checked by the action API.', scam: 'Check pressure tactics locally and verify a familiar voice with a private phrase.', sources: 'Choose what Threadline can remember by bringing it here.', privacy: 'Your sources stay on this device. Every model request has a receipt.' }[view];
 
   return <div className="app-shell">
@@ -249,7 +274,7 @@ function App() {
     </aside>
     {mobileMenu && <div className="mobile-scrim" onClick={() => setMobileMenu(false)} />}
     <main className="main-area">
-      <header className="topbar"><div className="topbar-left"><button className="mobile-menu-button icon-button" onClick={() => setMobileMenu(true)}><Menu size={19} /></button><div className="breadcrumbs"><span>Workspace</span><ChevronRight size={13} /><strong>{nav.concat(auxNav).find(n => n.id === view)?.label || 'Today'}</strong></div></div><div className="topbar-right"><LiveAssistantTrigger onClick={() => setShowLiveAssistant(true)} isActive={showLiveAssistant} /><span className="sync-label"><span className="sync-dot" /> Saved locally</span><button className="icon-button help-button" title="About Threadline" onClick={() => setToast('A personal memory with receipts. Always yours, always reviewable.')}><CircleHelp size={17} /></button><div className="top-avatar">Y</div></div></header>
+      <header className="topbar"><div className="topbar-left"><button className="mobile-menu-button icon-button" onClick={() => setMobileMenu(true)}><Menu size={19} /></button><div className="breadcrumbs"><span>Workspace</span><ChevronRight size={13} /><strong>{nav.concat(auxNav).find(n => n.id === view)?.label || 'Today'}</strong></div></div><div className="topbar-right">{!isInstalled && <button className="button button-soft install-app-button" onClick={installThreadline}><Download size={14} /> Install app</button>}<LiveAssistantTrigger onClick={() => setShowLiveAssistant(true)} isActive={showLiveAssistant} /><span className="sync-label"><span className="sync-dot" /> Saved locally</span><button className="icon-button help-button" title="About Threadline" onClick={() => setToast('A personal memory with receipts. Always yours, always reviewable.')}><CircleHelp size={17} /></button><div className="top-avatar">Y</div></div></header>
       <div className="page-wrap">
         {workspace.error && <div className="error-banner">{workspace.error} <button onClick={() => workspace.refresh()}>Retry</button></div>}
         <div className="page-heading"><div><div className="eyebrow">{view === 'today' ? dateLabel(localTime).toUpperCase() : 'THREADLINE WORKSPACE'}</div><h1>{shownTitle}</h1><p>{shownSubtitle}</p></div><div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}><LiveAssistantTrigger onClick={() => setShowLiveAssistant(true)} isActive={showLiveAssistant} /><button className="button button-primary add-button" onClick={openImport}><Plus size={16} /> {health?.demo_mode ? 'Synthetic demo mode' : 'Capture something'}</button></div></div>
@@ -268,7 +293,7 @@ function App() {
     </main>
     {showImport && !health?.demo_mode && <ImportDialog onClose={() => setShowImport(false)} onText={addText} onFiles={addFiles} />}
     {preview && <ScanDialog preview={preview} busy={busy} onClose={() => setPreview(null)} onLocal={() => runScan(false)} onRemote={() => runScan(true)} />}
-    <LiveAssistant isOpen={showLiveAssistant} onClose={() => setShowLiveAssistant(false)} setToast={setToast} />
+    <LiveAssistant isOpen={showLiveAssistant} onClose={() => setShowLiveAssistant(false)} setToast={setToast} onMemoryChange={() => workspace.refresh(true)} />
     {toast && <div className="toast"><span className="toast-mark"><Check size={14} /></span>{toast}<button onClick={() => setToast('')}><X size={14} /></button></div>}
   </div>;
 }
@@ -424,12 +449,12 @@ function PrivacyView({ health, events, summary, expanded, setExpanded, onExport 
     ['Prompt characters', summary?.payload_characters ?? 0, 'Across attempted requests'],
   ];
   return <div className="privacy-layout"><div className="privacy-main">
-    <section className="panel privacy-overview"><div className="panel-head"><div><div className="eyebrow">THE PRIVACY RECEIPT</div><h2>Your device, your memory.</h2></div><span className="local-tag"><LockKeyhole size={13} /> Local-first</span></div><p className="section-intro">Sources and durable memory live in the local SQLite workspace. A remote model request happens only after you inspect and confirm the preview.</p>
-      <div className="egress-summary"><div className="eyebrow">RUNNING DATA MOVEMENT TOTALS</div><div className="egress-summary-grid">{metrics.map(([label, value, note]) => <div key={label}><span>{label}</span><strong>{Number(value).toLocaleString()}</strong><small>{note}</small></div>)}</div><p className="egress-summary-note">Original source files are not uploaded as attachments. Confirmed requests send minimized text shown in each receipt. Regex redaction can miss personal information.</p></div>
-      <div className="egress-boundary"><div className="boundary-icon"><ArrowUpRightFromSquare size={16} /></div><div><strong>What leaves this device?</strong><p>Only the selected text included in a confirmed request. The receipt shows its exact request body and response status.</p></div></div>
+    <section className="panel privacy-overview"><div className="panel-head"><div><div className="eyebrow">THE PRIVACY RECEIPT</div><h2>Your device, your memory.</h2></div><span className="local-tag"><LockKeyhole size={13} /> Local-first</span></div><p className="section-intro">Sources and durable memory live in the local SQLite workspace. Chat itself stays local. Model scans/workflow planning and MCP actions require explicit confirmation.</p>
+      <div className="egress-summary"><div className="eyebrow">RUNNING DATA MOVEMENT TOTALS</div><div className="egress-summary-grid">{metrics.map(([label, value, note]) => <div key={label}><span>{label}</span><strong>{Number(value).toLocaleString()}</strong><small>{note}</small></div>)}</div><p className="egress-summary-note">Original source files are not uploaded as attachments. MCP arguments are sent as entered and are not automatically redacted. Regex redaction can miss personal information.</p></div>
+      <div className="egress-boundary"><div className="boundary-icon"><ArrowUpRightFromSquare size={16} /></div><div><strong>What leaves this device?</strong><p>Only a confirmed model payload or MCP tool call. Each receipt shows the exact request body/arguments and response status.</p></div></div>
     </section>
-    <section className="panel egress-panel"><div className="panel-head"><div><div className="eyebrow">MODEL EGRESS LOG</div><h2>Receipts <span className="small-count">{events.length}</span></h2></div><span className="model-chip"><span className="model-chip-dot" /> {health?.api_key_configured ? 'Nebius Token Factory' : 'No model key configured'}</span></div>{events.length ? <div className="egress-list">{shown.map(event => <div className="egress-event" key={event.id}><button className="egress-event-top" onClick={() => setExpanded(expanded === event.id ? null : event.id)}><span className={`egress-state ${event.status}`}><i />{event.status}</span><span className="egress-model">{event.model}</span><span className="egress-detail">{event.source_ids.length} source{event.source_ids.length === 1 ? '' : 's'} | {event.redacted_fields} redaction match{event.redacted_fields === 1 ? '' : 'es'}</span><time>{new Date(event.created_at).toLocaleString()}</time><ChevronDown className={expanded === event.id ? 'rotated' : ''} size={15} /></button>{expanded === event.id && <div className="egress-receipt"><div><span className="eyebrow">EXACT MINIMIZED PROMPT</span><button className="copy-payload" onClick={() => navigator.clipboard?.writeText(event.payload)}>Copy</button></div><pre>{event.payload}</pre>{event.response_summary && <p className="receipt-response">{event.response_summary}</p>}</div>}</div>)}</div> : <div className="quiet-empty"><div className="quiet-check"><LockKeyhole size={17} /></div><div><strong>No model requests yet.</strong><p>Local-only scans do not create egress requests.</p></div></div>}{events.length > 5 && <button className="panel-bottom-link" onClick={() => setShowAll(!showAll)}>{showAll ? 'Show recent only' : 'View all receipts'} <ArrowRight size={14} /></button>}</section>
-  </div><aside className="privacy-aside"><div className="device-boundary"><div className="device-top"><span className="device-light" /><span>YOUR DEVICE</span><MoreHorizontal size={15} /></div><div className="device-diagram"><div className="device-file"><FileText size={17} /><span>Sources</span><b>Local</b></div><div className="device-link"><span /><ArrowRight size={13} /><span /></div><div className="device-file memory"><Fingerprint size={17} /><span>Memory</span><b>Local</b></div><div className="device-egress"><ArrowUpRight size={14} /><span>Selected context</span></div></div><div className="device-note"><span className="runtime-dot connected" /> Confirmed requests go to Token Factory</div></div><button className="export-card" onClick={onExport}><span className="export-icon"><Download size={16} /></span><span><strong>Take your data with you</strong><small>Export your workspace as JSON</small></span><ArrowRight size={15} /></button><div className="local-caveat"><CircleHelp size={14} /><p>This database is not encrypted by the app. Use device-level disk encryption and use synthetic data in a hosted demo.</p></div></aside></div>;
+    <section className="panel egress-panel"><div className="panel-head"><div><div className="eyebrow">EXTERNAL EGRESS LOG</div><h2>Receipts <span className="small-count">{events.length}</span></h2></div><span className="model-chip"><span className="model-chip-dot" /> {health?.api_key_configured ? 'Nebius Token Factory available' : 'No model key configured'}</span></div>{events.length ? <div className="egress-list">{shown.map(event => <div className="egress-event" key={event.id}><button className="egress-event-top" onClick={() => setExpanded(expanded === event.id ? null : event.id)}><span className={`egress-state ${event.status}`}><i />{event.status}</span><span className="egress-model">{event.model}</span><span className="egress-detail">{event.source_ids.length} source{event.source_ids.length === 1 ? '' : 's'} | {event.redacted_fields} redaction match{event.redacted_fields === 1 ? '' : 'es'}</span><time>{new Date(event.created_at).toLocaleString()}</time><ChevronDown className={expanded === event.id ? 'rotated' : ''} size={15} /></button>{expanded === event.id && <div className="egress-receipt"><div><span className="eyebrow">EXACT OUTGOING PAYLOAD</span><button className="copy-payload" onClick={() => navigator.clipboard?.writeText(event.payload)}>Copy</button></div><pre>{event.payload}</pre>{event.response_summary && <p className="receipt-response">{event.response_summary}</p>}</div>}</div>)}</div> : <div className="quiet-empty"><div className="quiet-check"><LockKeyhole size={17} /></div><div><strong>No external requests yet.</strong><p>Local chat and local-only scans do not create egress requests.</p></div></div>}{events.length > 5 && <button className="panel-bottom-link" onClick={() => setShowAll(!showAll)}>{showAll ? 'Show recent only' : 'View all receipts'} <ArrowRight size={14} /></button>}</section>
+  </div><aside className="privacy-aside"><div className="device-boundary"><div className="device-top"><span className="device-light" /><span>YOUR DEVICE</span><MoreHorizontal size={15} /></div><div className="device-diagram"><div className="device-file"><FileText size={17} /><span>Sources</span><b>Local</b></div><div className="device-link"><span /><ArrowRight size={13} /><span /></div><div className="device-file memory"><Fingerprint size={17} /><span>Memory</span><b>Local</b></div><div className="device-egress"><ArrowUpRight size={14} /><span>Confirmed payloads</span></div></div><div className="device-note"><span className="runtime-dot connected" /> Model and MCP requests need consent</div></div><button className="export-card" onClick={onExport}><span className="export-icon"><Download size={16} /></span><span><strong>Take your data with you</strong><small>Export your workspace as JSON</small></span><ArrowRight size={15} /></button><div className="local-caveat"><CircleHelp size={14} /><p>This database is not encrypted by the app. Use device-level disk encryption and use synthetic data in a hosted demo.</p></div></aside></div>;
 }
 function ScanDialog({ preview, busy, onClose, onLocal, onRemote }) {
   const [showPayload, setShowPayload] = useState(true);

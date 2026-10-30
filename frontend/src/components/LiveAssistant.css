@@ -120,6 +120,14 @@
   gap: 8px;
 }
 
+.chat-history-popover{position:absolute;top:58px;right:14px;z-index:30;width:min(330px,calc(100% - 28px));max-height:55vh;overflow:auto;padding:8px;border:1px solid #344738;border-radius:9px;background:#18221b;box-shadow:0 14px 35px rgba(0,0,0,.38)}
+.chat-history-title{padding:7px 8px;color:#a8c4a9;font:600 8px var(--mono);letter-spacing:.6px;text-transform:uppercase}
+.chat-history-item{display:grid;gap:4px;width:100%;padding:9px 8px;border:0;border-radius:6px;background:transparent;color:#e4eee3;text-align:left;cursor:pointer}
+.chat-history-item:hover,.chat-history-item.current{background:#26372a}
+.chat-history-item span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px}
+.chat-history-item small,.chat-history-empty{color:#879889;font-size:8px}
+.chat-history-empty{padding:12px 8px}
+
 .live-icon-btn {
   width: 32px;
   height: 32px;

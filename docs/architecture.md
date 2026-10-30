@@ -20,7 +20,7 @@
 4. The user reviews each loop and any proposed action. Approved local reminders/drafts/calendar exports are written to the local database or returned as downloadable files.
 5. Before automatic execution, the API checks the global switch, per-action level, reversible-tool allowlist, and that tool's UTC-day cap. Shadow mode leaves actions in the review queue, compares a private majority-choice prediction with the later decision, and accumulates statistical evidence. The system never raises the level automatically.
 6. Active precommitments are checked against the host's local clock at proposal and approval time. A matching rule disables automatic execution; manual approval requires a reason of at least 20 characters, which is stored with the action.
-7. For a user-demand workflow, the compiler preview contains no sources or memory; only after confirmation does it send the redacted task and tool schema to Nemotron. When revising a saved workflow, the selected current spec is also included and visible in that preview. The returned workflow is validated and saved. A separate dry-run and user approval gate local changes before the deterministic executor writes any checkpoint or draft.
+7. For a user-demand workflow, the compiler preview contains no sources or memory; only after confirmation does it send the redacted task and registered tool schema to Nemotron. When revising a saved workflow, the selected current spec is also included and visible in that preview. The returned workflow is validated and saved. A separate dry-run and user approval gate side effects before the executor runs local tools or a confirmed external MCP call.
 
 ## Failure behavior
 
@@ -32,7 +32,7 @@
 
 ## Runtime and security
 
-Direct local mode uses the user's environment key and sends one approved request to Token Factory. The in-app policy checks constrain Threadline's own local action handlers; they are not an OS-level sandbox. A NemoClaw/OpenShell deployment must keep the provider credential in OpenShell and route inference through the sandbox-managed provider; do not place a real key in the image or source. The sample runbook describes the intended configuration but still requires setup and verification on a supported Linux host. Windows WSL2 is experimental for OpenShell. Hermes is not currently launched by this application.
+Direct local mode uses the user's environment key and sends one approved request to Token Factory. MCP uses the official Python SDK v1 and session/initialize transport era; it does not support MCP 2026-07-28 stateless discovery yet. Every external tool call requires user confirmation and is recorded in the egress ledger. The in-app policy checks constrain Threadline's handlers; they are not an OS-level sandbox. OpenShell/NemoClaw deployment is independent of this app process. Hermes is not currently launched by this application.
 
 This app's database is not encrypted by the application, and the regex redactor is not a complete de-identification system. See the UI's privacy notice and README.
 

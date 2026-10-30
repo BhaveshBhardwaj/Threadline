@@ -464,7 +464,7 @@ def egress_summary():
             "redaction_matches": row["redaction_matches"] or 0,
             "payload_characters": row["payload_characters"] or 0,
             "local_only_scans": local_scans, "source_files_uploaded": 0,
-            "note": "Original files are not uploaded as attachments. Confirmed requests send minimized text shown in the receipt; redaction matches count pattern replacements, not guaranteed removed identities."}
+            "note": "Includes confirmed model requests and MCP tool calls. MCP arguments are sent as entered and are not automatically redacted; inspect each receipt. Redaction matches count pattern replacements, not guaranteed removed identities."}
 
 
 @router.post("/scam/check")
@@ -781,6 +781,9 @@ def export_data():
             "contracts": [{**dict(r), "red_team": json_value(r["red_team"], {})} for r in db.execute("SELECT * FROM contracts ORDER BY created_at").fetchall()],
             "workflow_runs": workflow_runs,
             "workflow_definitions": workflow_definitions,
+            "chat_sessions": [dict(r) for r in db.execute("SELECT * FROM chat_sessions ORDER BY created_at").fetchall()],
+            "chat_messages": [{**dict(r), "action_json": json_value(r["action_json"], {})}
+                              for r in db.execute("SELECT * FROM chat_messages ORDER BY created_at,rowid").fetchall()],
             "activity": [dict(r) for r in db.execute("SELECT * FROM activity ORDER BY created_at").fetchall()],
             "autonomy_control": {"enabled": bool(int(autonomy["value"])) if autonomy else True,
                                  "updated_at": autonomy["updated_at"] if autonomy else None},

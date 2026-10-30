@@ -99,8 +99,20 @@ TOOL_MANIFESTS: dict[str, dict[str, Any]] = {
 }
 
 
+def _workflow_manifests() -> dict[str, dict[str, Any]]:
+    manifests = dict(TOOL_MANIFESTS)
+    try:
+        from .mcp_connectors import get_workflow_tool_manifests
+        manifests.update(get_workflow_tool_manifests())
+    except Exception:
+        # Local Threadline workflows remain available if MCP registry/database is unavailable.
+        pass
+    return manifests
+
+
 def validate_spec(spec: WorkflowSpec, input_values: dict[str, Any] | None = None) -> list[str]:
     errors: list[str] = []
+    manifests = _workflow_manifests()
     nodes = {node.id: node for node in spec.nodes}
     if spec.budgets.egress_kb != 0:
         errors.append("Remote model egress is disabled in this workflow runtime")
@@ -129,12 +141,12 @@ def validate_spec(spec: WorkflowSpec, input_values: dict[str, Any] | None = None
     for node in spec.nodes:
         observed_taint = "trusted"
         if node.type == "tool":
-            if not node.tool or node.tool not in TOOL_MANIFESTS:
+            if not node.tool or node.tool not in manifests:
                 errors.append(f"Node {node.id} uses an unregistered tool")
                 continue
-            manifest = TOOL_MANIFESTS[node.tool]
+            manifest = manifests[node.tool]
             unknown = set(node.args) - set(manifest["args"])
-            missing = set(manifest["args"]) - set(node.args)
+            missing = set(manifest.get("required_args", manifest["args"])) - set(node.args)
             if unknown:
                 errors.append(f"Node {node.id} has unsupported arguments: {', '.join(sorted(unknown))}")
             if missing:
@@ -149,11 +161,13 @@ def validate_spec(spec: WorkflowSpec, input_values: dict[str, Any] | None = None
                         actual = "string"
                     elif isinstance(value, int) and not isinstance(value, bool):
                         actual = "integer"
+                    elif isinstance(value, bool):
+                        actual = "boolean"
                     elif isinstance(value, list):
                         actual = "string_list" if all(isinstance(v, str) for v in value) else "loop_list" if all(isinstance(v, dict) for v in value) else "list"
                     elif isinstance(value, dict):
                         actual = "object"
-                    if actual != expected and not (expected == "object" and actual in {"object", "list", "loop_list"}):
+                    if actual != expected and not (expected == "object" and actual in {"object", "list", "loop_list", "string_list"}):
                         errors.append(f"Node {node.id} argument {key} expects {expected}, got {actual or 'unsupported'}")
                     observed_taint = "derived" if taint_rank[observed_taint] < taint_rank["derived"] else observed_taint
                 if isinstance(value, str) and value.startswith("$"):
@@ -173,7 +187,7 @@ def validate_spec(spec: WorkflowSpec, input_values: dict[str, Any] | None = None
                         if known:
                             upstream = nodes[ref]
                             upstream_tool = upstream.tool or (upstream.do_tool if upstream.type == "map" else None)
-                            upstream_manifest = TOOL_MANIFESTS.get(upstream_tool or "", {})
+                            upstream_manifest = manifests.get(upstream_tool or "", {})
                             output_path = parts[1] if len(parts) > 1 else ""
                             actual = upstream_manifest.get("outputs", {}).get(output_path)
                             if upstream.type == "map" and output_path in {"items", "count"}:
@@ -200,11 +214,11 @@ def validate_spec(spec: WorkflowSpec, input_values: dict[str, Any] | None = None
                         errors.append(f"Map node {node.id} references unknown upstream node {parts[0]}")
                     elif parts[0] not in node.depends_on:
                         errors.append(f"Map node {node.id} must depend on referenced node {parts[0]}")
-            if not node.do_tool or node.do_tool not in TOOL_MANIFESTS:
+            if not node.do_tool or node.do_tool not in manifests:
                 errors.append(f"Map node {node.id} uses an unregistered do_tool")
             else:
-                target_manifest = TOOL_MANIFESTS[node.do_tool]
-                missing = set(target_manifest["args"]) - set(node.do_args)
+                target_manifest = manifests[node.do_tool]
+                missing = set(target_manifest.get("required_args", target_manifest["args"])) - set(node.do_args)
                 if missing:
                     errors.append(f"Map node {node.id} do_args is missing required arguments: {', '.join(sorted(missing))}")
             if node.max_items < 1 or node.max_items > 50:
@@ -408,7 +422,7 @@ def _resolve_item(value: Any, item: Any, inputs: dict, outputs: dict) -> Any:
     return _resolve(value, inputs, outputs)
 
 
-def _run_tool(tool: str, args: dict) -> dict:
+def _run_tool(tool: str, args: dict, confirmed: bool = False) -> dict:
     if tool == "source.list":
         with connect() as db:
             rows = db.execute("SELECT id,filename,kind,title,created_at,scanned FROM sources ORDER BY created_at DESC LIMIT 100").fetchall()
@@ -463,6 +477,13 @@ def _run_tool(tool: str, args: dict) -> dict:
             "request_summary": summary[:200] if summary else "None",
             "verified_at": now_iso()
         }
+    manifest = _workflow_manifests().get(tool)
+    if manifest and manifest.get("connector_id"):
+        from .mcp_connectors import execute_universal_tool
+        result = execute_universal_tool(tool, args, caller="workflow",
+                                       connector_id=manifest["connector_id"], confirmed=confirmed)
+        return {"success": result.get("success", False),
+                "result": result.get("structured") if result.get("structured") is not None else result.get("content", [])}
     raise ValueError("Tool is not registered")
 
 
@@ -486,6 +507,7 @@ def _compensate(run_id: str, spec: WorkflowSpec) -> dict:
         nodes = db.execute("SELECT * FROM workflow_node_runs WHERE run_id=? AND status='completed' ORDER BY rowid DESC", (run_id,)).fetchall()
 
     spec_nodes_map = {n.id: n for n in spec.nodes}
+    manifests = _workflow_manifests()
     compensated_nodes = []
     failures = []
 
@@ -495,9 +517,9 @@ def _compensate(run_id: str, spec: WorkflowSpec) -> dict:
         if not node:
             continue
         tool_name = node.tool if node.type == "tool" else (node.do_tool if node.type == "map" else None)
-        if not tool_name or tool_name not in TOOL_MANIFESTS:
+        if not tool_name or tool_name not in manifests:
             continue
-        inverse_name = TOOL_MANIFESTS[tool_name].get("inverse")
+        inverse_name = manifests[tool_name].get("inverse")
         if not inverse_name:
             continue
 
@@ -539,8 +561,9 @@ def _execute(run_id: str, spec: WorkflowSpec, inputs: dict) -> dict:
     skipped_nodes: set[str] = set()
     try:
         with connect() as db:
-            run = db.execute("SELECT outputs FROM workflow_runs WHERE id=?", (run_id,)).fetchone()
+            run = db.execute("SELECT outputs,approved FROM workflow_runs WHERE id=?", (run_id,)).fetchone()
         outputs = json_value(run["outputs"], {})
+        run_approved = bool(run["approved"])
         for node in _ordered_nodes(spec):
             if node.id in skipped_nodes:
                 with connect() as db:
@@ -561,7 +584,7 @@ def _execute(run_id: str, spec: WorkflowSpec, inputs: dict) -> dict:
             try:
                 if node.type == "tool":
                     args = {key: _resolve(value, inputs, outputs) for key, value in node.args.items()}
-                    output = _run_tool(node.tool, args)
+                    output = _run_tool(node.tool, args, confirmed=run_approved)
                 elif node.type == "map":
                     list_to_map = _resolve(node.over, inputs, outputs)
                     if not isinstance(list_to_map, list):
@@ -570,7 +593,7 @@ def _execute(run_id: str, spec: WorkflowSpec, inputs: dict) -> dict:
                     map_results = []
                     for item in items_to_run:
                         resolved_args = {k: _resolve_item(v, item, inputs, outputs) for k, v in node.do_args.items()}
-                        res = _run_tool(node.do_tool, resolved_args)
+                        res = _run_tool(node.do_tool, resolved_args, confirmed=run_approved)
                         map_results.append(res)
                     output = {"items": map_results, "count": len(map_results), "tool": node.do_tool}
                 elif node.type == "branch":
@@ -591,7 +614,7 @@ def _execute(run_id: str, spec: WorkflowSpec, inputs: dict) -> dict:
                         iter_outputs = {}
                         for b_node in body_nodes:
                             b_args = {k: _resolve(v, inputs, {**outputs, **iter_outputs}) for k, v in b_node.args.items()}
-                            b_out = _run_tool(b_node.tool, b_args)
+                            b_out = _run_tool(b_node.tool, b_args, confirmed=run_approved)
                             iter_outputs[b_node.id] = b_out
                             outputs[b_node.id] = b_out
                         loop_history.append(iter_outputs)
@@ -687,7 +710,7 @@ def list_templates():
 
 @router.get("/tools")
 def list_tools():
-    return TOOL_MANIFESTS
+    return _workflow_manifests()
 
 
 @router.get("/definitions/{workflow_id}")
@@ -734,11 +757,11 @@ def compile_preview(body: CompilePreviewRequest):
     for key, value in name_counts.items():
         redaction_counts[key] = redaction_counts.get(key, 0) + value
     prompt = {
-        "task": "Translate the user's request into a new Threadline workflow specification. Return only a JSON object matching workflow_spec_schema. Do not claim completed work. Compose registered tools using node types: 'tool', 'map', 'branch', 'loop', 'verify'. Keep all model, token, spend, and egress budgets at zero. Use on_demand trigger. For 'map' nodes, specify 'over' ($upstream.list), 'do_tool', and 'do_args' using $item. For 'branch' nodes, specify 'condition' and 'then_node'/'else_node'. For 'verify' nodes, specify 'depends_on'. Refer to typed inputs as $inputs.name. Every referenced node must be in depends_on. Set input_taint to the most restrictive taint of referenced values: untrusted source text stays untrusted and open-loop summaries are derived. Reminder and draft proposal tools pass through the existing L0-L4 policy, global pause, quiet-hours rules, caps, approval queue, and undo ledger; never imply that a draft is sent. Do not create payment or external-write steps. If the request cannot be fulfilled with the listed tools, return the simplest safe workflow and describe the limitation in description.",
+        "task": "Translate the user's request into a new Threadline workflow specification. Return only a JSON object matching workflow_spec_schema. Do not claim completed work. Compose only registered tools using node types: 'tool', 'map', 'branch', 'loop', 'verify'. Keep model tokens, spend, and model-egress budgets at zero. Use on_demand trigger. For 'map' nodes specify 'over', 'do_tool', 'do_args' using $item, and max_items. For 'branch' nodes specify condition and targets. For 'verify' nodes specify depends_on. Refer to typed inputs as $inputs.name; every referenced node must be a dependency. Propagate untrusted source taint. Reminder and draft proposal tools follow local action policy. Connected MCP tools send their arguments to that named MCP server; choose them only when needed for the user's explicit task, label their risk exactly as declared, and rely on the separate simulation and explicit run approval before any connector egress or external write. Never claim an external action completed before a successful tool receipt. Do not invent a connector or tool. If the request cannot be completed with the registered tools, describe the limitation in the workflow description.",
         "workflow_name": safe_name,
         "save_as_skill": body.save_as_skill,
         "user_request": safe_request,
-        "registered_tool_manifests": TOOL_MANIFESTS,
+        "registered_tool_manifests": _workflow_manifests(),
         "workflow_spec_schema": WorkflowSpec.model_json_schema(),
         "existing_workflow_to_revise": base_spec.model_dump() if base_spec else None,
     }
@@ -871,9 +894,10 @@ def simulate_workflow(body: RunRequest):
 
 def _simulate_spec(spec: WorkflowSpec) -> dict:
     effects = []
+    manifests = _workflow_manifests()
     for node in _ordered_nodes(spec):
         if node.type == "map":
-            manifest = TOOL_MANIFESTS.get(node.do_tool, {})
+            manifest = manifests.get(node.do_tool, {})
             effects.append({
                 "node_id": node.id,
                 "type": "map",
@@ -912,10 +936,10 @@ def _simulate_spec(spec: WorkflowSpec) -> dict:
                 "depends_on": node.depends_on,
             })
             continue
-        if node.type != "tool" or node.tool not in TOOL_MANIFESTS:
+        if node.type != "tool" or node.tool not in manifests:
             effects.append({"node_id": node.id, "type": node.type, "side_effects": "approval_checkpoint" if node.type == "approval" else "verification"})
             continue
-        manifest = TOOL_MANIFESTS[node.tool]
+        manifest = manifests[node.tool]
         effect = {"node_id": node.id, "tool": node.tool, "side_effects": manifest["side_effects"], "risk": manifest["risk"], "data_egress": manifest["data_egress"], "needs_scope": manifest["needs_scope"]}
         action_type = manifest.get("policy_action_type")
         if action_type:
@@ -936,19 +960,21 @@ def start_workflow(body: RunRequest):
     spec = _get_spec(body.workflow_id)
     if not spec:
         raise HTTPException(404, "Unknown workflow template")
+    manifests = _workflow_manifests()
     errors = validate_spec(spec, body.inputs)
     if errors:
         raise HTTPException(422, {"errors": errors})
     for node in spec.nodes:
-        action_type = TOOL_MANIFESTS.get(node.tool or "", {}).get("policy_action_type")
+        action_type = manifests.get(node.tool or "", {}).get("policy_action_type")
         if action_type:
             with connect() as db:
                 policy = db.execute("SELECT autonomy_level FROM policies WHERE action_type=?", (action_type,)).fetchone()
             if not policy or policy["autonomy_level"] == 0:
                 raise HTTPException(403, f"The {action_type} tool is observe-only. Raise its autonomy level before this workflow can propose it.")
-    has_local_writes = any(TOOL_MANIFESTS[node.tool]["side_effects"] != "read" for node in spec.nodes if node.tool)
-    if has_local_writes and not body.approved:
-        raise HTTPException(428, "Run the simulation, review its local writes, then retry with approved=true")
+    requires_approval = any(manifests.get(node.tool or "", {}).get("side_effects") not in {None, "read", "verification"}
+                            for node in spec.nodes if node.tool)
+    if requires_approval and not body.approved:
+        raise HTTPException(428, "Run the simulation, review all local writes and MCP egress, then retry with approved=true")
     if any(node.tool == "skill.scan_local" for node in spec.nodes):
         from .config import DEMO_MODE
         from .db import connect as db_connect
@@ -960,8 +986,8 @@ def start_workflow(body: RunRequest):
     run_id = str(uuid4())
     try:
         with connect() as db:
-            db.execute("INSERT INTO workflow_runs(id,workflow_id,workflow_version,status,inputs,outputs,idempotency_key,created_at,updated_at) VALUES(?,?,?,'queued',?,'{}',?,?,?)",
-                       (run_id, spec.id, spec.version, json.dumps(body.inputs), body.idempotency_key, now_iso(), now_iso()))
+            db.execute("INSERT INTO workflow_runs(id,workflow_id,workflow_version,status,inputs,outputs,idempotency_key,approved,created_at,updated_at) VALUES(?,?,?,'queued',?,'{}',?,?,?,?)",
+                       (run_id, spec.id, spec.version, json.dumps(body.inputs), body.idempotency_key, int(body.approved), now_iso(), now_iso()))
     except Exception:
         if body.idempotency_key:
             with connect() as db:

@@ -1,32 +1,21 @@
-"""Unified Live Sovereign AI Assistant (ChatGPT & Gemini Live Style).
-
-Provides an always-on, conversational and voice-interactive AI delegate.
-Coordinates the 5 pillars under the hood (memory, preferences, conformal risk,
-synthesizer, causal world model) while presenting a seamless conversational interface
-for desktop and mobile users.
-"""
+"""Local chat actions, persistent commitment capture, and workflow preflight routes."""
 
 import json
 import re
-import urllib.request
-import urllib.error
+import calendar
 from datetime import date, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from .config import API_KEY, NANO_MODEL, SUPER_MODEL, TOKEN_FACTORY_BASE_URL
 from .db import connect, json_value, now_iso
-from .privacy import redact
 from .preference_model import extract_features, predict_approval
 from .conformal import evaluate_conformal_gate
 from .scam import inspect_message
 from .world_model import simulate_forward_horizon
-from .mcp_connectors import execute_universal_tool, get_all_available_tools
-from .apprenticeship import get_native_foreground_window
-from .synthesizer import synthesize_tool, SynthesizeToolRequest
-from .device_agent import execute_device_goal_engine
+from .mcp_connectors import get_all_available_tools
+from .workflows import CompilePreviewRequest, compile_preview
 
 router = APIRouter(prefix="/api/live", tags=["live_assistant"])
 
@@ -41,6 +30,56 @@ class LiveChatRequest(BaseModel):
     history: list[ChatMessage] = Field(default_factory=list)
     continuous_mode: bool = False
     context_hint: str | None = None
+    request_id: str | None = Field(default=None, min_length=8, max_length=80, pattern=r"^[A-Za-z0-9._:-]+$")
+    session_id: str | None = Field(default=None, min_length=8, max_length=80, pattern=r"^[A-Za-z0-9._:-]+$")
+
+
+@router.post("/sessions")
+def create_chat_session():
+    session_id = "chat_" + uuid4().hex[:16]
+    now = now_iso()
+    with connect() as db:
+        db.execute("INSERT INTO chat_sessions(id,title,created_at,updated_at) VALUES(?,?,?,?)",
+                   (session_id, "New conversation", now, now))
+    return {"session_id": session_id, "title": "New conversation", "created_at": now, "updated_at": now}
+
+
+@router.get("/sessions")
+def list_chat_sessions():
+    with connect() as db:
+        rows = db.execute("SELECT id,title,created_at,updated_at FROM chat_sessions ORDER BY updated_at DESC LIMIT 50").fetchall()
+    return [dict(row) for row in rows]
+
+
+@router.get("/sessions/{session_id}")
+def get_chat_session(session_id: str):
+    with connect() as db:
+        session = db.execute("SELECT id,title,created_at,updated_at FROM chat_sessions WHERE id=?", (session_id,)).fetchone()
+        if not session:
+            raise HTTPException(404, "Chat session not found")
+        rows = db.execute("SELECT role,content,model,action_json,created_at FROM chat_messages WHERE session_id=? ORDER BY created_at,rowid", (session_id,)).fetchall()
+    messages = []
+    for row in rows:
+        item = dict(row)
+        response = json_value(item.pop("action_json"), {}) or {}
+        item["voice_summary"] = response.get("voice_summary")
+        item["action_executed"] = response.get("action_executed")
+        messages.append(item)
+    return {"session": dict(session), "messages": messages}
+
+
+def _persist_chat_message(session_id: str, role: str, content: str, request_id: str | None,
+                          model: str | None = None, response: dict[str, Any] | None = None) -> None:
+    now = now_iso()
+    with connect() as db:
+        db.execute("INSERT OR IGNORE INTO chat_messages(id,session_id,role,content,model,action_json,request_id,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                   ("msg_" + uuid4().hex[:16], session_id, role, content, model,
+                    json.dumps(response, ensure_ascii=False) if response else None, request_id, now))
+        if role == "user":
+            db.execute("UPDATE chat_sessions SET title=CASE WHEN title='New conversation' THEN ? ELSE title END,updated_at=? WHERE id=?",
+                       (content.strip()[:72] or "New conversation", now, session_id))
+        else:
+            db.execute("UPDATE chat_sessions SET updated_at=? WHERE id=?", (now, session_id))
 
 
 def get_user_context_snapshot() -> dict[str, Any]:
@@ -68,46 +107,396 @@ def get_user_context_snapshot() -> dict[str, Any]:
     }
 
 
-def _execute_agentic_action(user_text: str, context: dict[str, Any]) -> dict[str, Any] | None:
+def _next_month_day(day: int, today: date) -> date:
+    year, month = today.year, today.month
+    for _ in range(24):
+        if day <= calendar.monthrange(year, month)[1]:
+            candidate = date(year, month, day)
+            if candidate >= today:
+                return candidate
+        month += 1
+        if month > 12:
+            year, month = year + 1, 1
+    raise ValueError("Could not calculate the next monthly occurrence")
+
+
+def _capture_chat_commitment(user_text: str, request_id: str | None,
+                             evidence_text: str | None = None) -> dict[str, Any] | None:
+    """Capture explicit local task/event requests, including common recurring dates."""
+    text = re.sub(r"\s+", " ", user_text).strip()
+    lower = text.casefold()
+    monthly_day = None
+    day_match = re.search(r"\b(?:every|each)\s+(\d{1,2})(?:st|nd|rd|th)?\s+(?:of|oof)\s+(?:the\s+)?month\b", lower)
+    if not day_match:
+        day_match = re.search(r"\b(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)?\s*(?:of\s*)?(?:every|each)\s*month\b", lower)
+    if not day_match:
+        day_match = re.search(r"\b(?:every|each)\s*month\s+(?:on\s+)?(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)?\b", lower)
+    if day_match:
+        possible_day = int(day_match.group(1))
+        if 1 <= possible_day <= 31:
+            monthly_day = possible_day
+
+    weekly_match = re.search(r"\b(?:every|each)\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b", lower)
+    daily = bool(re.search(r"\b(?:every|each)\s+day\b", lower))
+    recurrence_rule = None
+    next_date = None
+    recurrence_detail = None
+    today = date.today()
+    if monthly_day:
+        recurrence_rule = f"FREQ=MONTHLY;BYMONTHDAY={monthly_day}"
+        next_date = _next_month_day(monthly_day, today)
+        recurrence_detail = f"Repeats monthly on day {monthly_day}."
+        if next_date.day != monthly_day:
+            recurrence_detail += f" The next valid occurrence is {next_date.isoformat()}."
+    elif weekly_match:
+        weekday = weekly_match.group(1)
+        weekday_index = {name.casefold(): index for index, name in enumerate(calendar.day_name)}[weekday]
+        offset = (weekday_index - today.weekday()) % 7
+        next_date = today + timedelta(days=offset)
+        recurrence_rule = f"FREQ=WEEKLY;BYDAY={weekday[:2].upper()}"
+        recurrence_detail = f"Repeats every {weekday.title()}."
+    elif daily:
+        recurrence_rule = "FREQ=DAILY"
+        next_date = today
+        recurrence_detail = "Repeats daily."
+
+    # A recurrence phrase or an incidental verb like “go” is not a save command.
+    # Only an imperative capture request is allowed to create memory.
+    explicit_capture = bool(re.match(r"^(?:please\s+)?(?:add|create|track|remember|note|schedule|save|remind me)\b", lower))
+    if not explicit_capture:
+        return None
+
+    title = text
+    title = re.sub(r"^(?:please\s+)?(?:add|create|track|remember|note|schedule|save)(?:\s+(?:this|that|a|an|the|event|task|reminder|appointment))?\s+", "", title, flags=re.I)
+    title = re.sub(r"\b(?:every|each)\s+\d{1,2}(?:st|nd|rd|th)?\s+(?:of|oof)\s+(?:the\s+)?month\b", " ", title, flags=re.I)
+    title = re.sub(r"\b(?:the\s+)?\d{1,2}(?:st|nd|rd|th)?\s*(?:of\s*)?(?:every|each)\s*month\b", " ", title, flags=re.I)
+    title = re.sub(r"\b(?:every|each)\s*month\s+(?:on\s+)?(?:the\s+)?\d{1,2}(?:st|nd|rd|th)?\b", " ", title, flags=re.I)
+    title = re.sub(r"\b(?:every|each)\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|day)\b", " ", title, flags=re.I)
+    title = re.sub(r"\b(?:on|at)\s+(?:the\s+)?\d{1,2}(?:st|nd|rd|th)?\b", " ", title, flags=re.I)
+    title = re.sub(r"\b(?:i|we)\s+(?:(?:will|can|should)\s+)?", "", title, flags=re.I)
+    title = re.sub(r"\s+", " ", title).strip(" .,!?:;-\t")
+    if not title or len(title) > 180:
+        return {"type": "capture_needs_detail", "message": "I can save this, but please include what the task or event is called."}
+
+    normalized_title = title[0].upper() + title[1:]
+    kind = "appointment" if recurrence_rule or re.search(r"\b(meet|meeting|visit|appointment|event|calendar|go|attend|class|practice|cricket)\b", title, re.I) else "task"
+    now = now_iso()
+    loop_id = "loop_chat_" + uuid4().hex[:12]
+    evidence = json.dumps([{"source": "Live Assistant", "quote": evidence_text or text}], ensure_ascii=False)
+    detail = recurrence_detail or "Captured directly from the user's chat request."
+
+    with connect() as db:
+        existing = None
+        if request_id:
+            existing = db.execute("SELECT * FROM loops WHERE request_id=?", (request_id,)).fetchone()
+        if not existing:
+            existing = db.execute(
+                "SELECT * FROM loops WHERE status='open' AND lower(title)=lower(?) AND kind=? "
+                "AND COALESCE(recurrence_rule,'')=COALESCE(?,'') LIMIT 1",
+                (normalized_title, kind, recurrence_rule),
+            ).fetchone()
+        if existing:
+            loop = dict(existing)
+            created = False
+        else:
+            db.execute(
+                """INSERT INTO loops(id,title,detail,kind,status,due_at,confidence,evidence,created_at,updated_at,source_id,recurrence_rule,request_id)
+                   VALUES(?,?,?,?,'open',?,0.98,?,?,?,NULL,?,?)""",
+                (loop_id, normalized_title, detail, kind, next_date.isoformat() if next_date else None, evidence, now, now, recurrence_rule, request_id),
+            )
+            db.execute("INSERT INTO activity(id,event_type,detail,created_at) VALUES(?,?,?,?)",
+                       (str(uuid4()), "loop_created", f"Captured from Live Assistant: {normalized_title}", now))
+            loop = {"id": loop_id, "title": normalized_title, "kind": kind,
+                    "due_at": next_date.isoformat() if next_date else None, "recurrence_rule": recurrence_rule}
+            created = True
+
+    recurrence_label = f" It repeats ({recurrence_rule})." if recurrence_rule else ""
+    due_label = f" Next occurrence: {next_date.isoformat()}." if next_date else ""
+    verb = "Saved" if created else "Already saved"
+    return {"type": "loop_created", "title": loop["title"], "loop_id": loop["id"],
+            "kind": loop.get("kind", kind), "due_at": loop.get("due_at"),
+            "recurrence_rule": loop.get("recurrence_rule"), "created": created,
+            "message": f"{verb} '{loop['title']}' to your open loops.{due_label}{recurrence_label}"}
+
+
+def _handle_loop_deletion(user_text: str) -> dict[str, Any] | None:
+    lower = re.sub(r"\s+", " ", user_text.strip().casefold())
+    quoted = re.match(r"^(?:please\s+)?(?:delete|remove|forget)\s+(?:the\s+)?(?:\"([^\"]+)\"|'([^']+)'|“([^”]+)”|‘([^’]+)’)\s*$", lower)
+    match = re.match(r"^(?:please\s+)?(?:delete|remove|forget)\s+(.+)$", lower)
+    if not quoted and not match:
+        return None
+    quoted_target = next((item for item in quoted.groups() if item is not None), None) if quoted else None
+    target = quoted_target if quoted_target is not None else re.sub(
+        r"\b(?:from (?:my )?memory|from (?:my )?open loops?|open loops?|commitments?|tasks?|loops?)\b", " ", match.group(1)
+    )
+    if quoted_target is None:
+        target = re.sub(r"^(?:the|my|this|that)\s+", "", target)
+    target = target.strip(" .,!?:;\t\"'")
+    if not target or (quoted_target is None and target in {"it", "that", "this", "them", "all", "everything"}):
+        return {"type": "loop_delete_needs_title", "message": "Tell me the exact commitment title to delete. I did not remove anything."}
+
+    with connect() as db:
+        rows = db.execute("SELECT id,title FROM loops WHERE status='open' AND lower(title)=lower(?)", (target,)).fetchall()
+        if not rows:
+            rows = db.execute("SELECT id,title FROM loops WHERE status='open' AND lower(title) LIKE ? ORDER BY created_at DESC LIMIT 10", (f"%{target}%",)).fetchall()
+        # Do not guess if a broad word could refer to unrelated loop titles.
+        exact_titles = {row["title"].casefold() for row in rows}
+        if len(rows) and len(exact_titles) > 1:
+            choices = ", ".join(sorted({row["title"] for row in rows}))
+            return {"type": "loop_delete_needs_title", "message": f"I found multiple matches ({choices}). Tell me which exact title to delete; nothing was removed."}
+        if not rows:
+            return {"type": "loop_deleted", "deleted_count": 0, "message": f"I couldn't find an open commitment titled '{target}'. Nothing was removed."}
+        titles = sorted({row["title"] for row in rows})
+        ids = [row["id"] for row in rows]
+        db.executemany("DELETE FROM loops WHERE id=?", [(loop_id,) for loop_id in ids])
+        db.execute("INSERT INTO activity(id,event_type,detail,created_at) VALUES(?,?,?,?)",
+                   (str(uuid4()), "chat_loop_deleted", f"Deleted from chat: {', '.join(titles)} ({len(ids)} row(s))", now_iso()))
+    label = ", ".join(f'"{title}"' for title in titles)
+    return {"type": "loop_deleted", "titles": titles, "deleted_count": len(ids),
+            "message": f"Deleted {label} from open-loop memory."}
+
+
+def _is_schedule_question(text: str) -> bool:
+    lower = text.casefold()
+    return bool(re.search(r"\b(when (?:do|will|should|can|am) i|when (?:is|was) my|when am i|what (?:date|time) (?:is|was))\b", lower))
+
+
+def _handle_contextual_save(user_text: str, session_id: str | None, request_id: str | None) -> dict[str, Any] | None:
+    """Resolve a short confirmation only when the immediately preceding chat invited saving."""
+    normalized = re.sub(r"\s+", " ", user_text.casefold()).strip(" .,!?:;")
+    is_save_command = bool(re.fullmatch(
+        r"(?:(?:yes|yeah|yep|yup|sure|okay|ok|please)\s+)*(?:save|remember|add|track)\s+(?:it|that|this)",
+        normalized,
+    ))
+    is_affirmation = bool(re.fullmatch(
+        r"(?:yes|yeah|yep|yup|sure|okay|ok)(?:\s+please)?|"
+        r"(?:(?:yes|yeah|yep|yup|sure|okay|ok)\s+)?do\s+(?:it|that)|"
+        r"go ahead(?:\s+and\s+(?:save|do)\s+(?:it|that))?",
+        normalized,
+    ))
+    if not (is_save_command or is_affirmation):
+        return None
+    if not session_id:
+        return {"type": "capture_needs_detail", "message": "Tell me what you want me to save; I don't know what 'it' refers to."}
+
+    with connect() as db:
+        current = db.execute(
+            "SELECT rowid FROM chat_messages WHERE session_id=? AND role='user' AND request_id IS ? ORDER BY rowid DESC LIMIT 1",
+            (session_id, request_id),
+        ).fetchone()
+        if not current:
+            current = db.execute(
+                "SELECT rowid FROM chat_messages WHERE session_id=? AND role='user' ORDER BY rowid DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+        if not current:
+            return {"type": "capture_needs_detail", "message": "Tell me what you want me to save; I don't know what 'it' refers to."}
+        previous_assistant = db.execute(
+            "SELECT rowid,content,action_json FROM chat_messages WHERE session_id=? AND role='assistant' AND rowid<? ORDER BY rowid DESC LIMIT 1",
+            (session_id, current["rowid"]),
+        ).fetchone()
+        if not previous_assistant:
+            return {"type": "capture_needs_detail", "message": "Tell me what you want me to save; I don't know what 'it' refers to."}
+        prior_result = json_value(previous_assistant["action_json"], {}) or {}
+        prior_action = prior_result.get("action_executed") or {}
+        if prior_action.get("type") == "loop_created":
+            title = prior_action.get("title", "that commitment")
+            return {"type": "loop_created", "title": title, "loop_id": prior_action.get("loop_id"),
+                    "due_at": prior_action.get("due_at"), "recurrence_rule": prior_action.get("recurrence_rule"),
+                    "created": False, "message": f"Already saved '{title}' to your open loops."}
+        invitation = previous_assistant["content"].casefold()
+        if not any(phrase in invitation for phrase in (
+            "i can save it if you ask me to remember or add it",
+            "say 'yes' or 'save it' and i'll save this commitment",
+        )):
+            return {"type": "capture_needs_detail", "message": "I don't have an unsaved item in this conversation. Tell me what you want me to save."}
+        previous_user = db.execute(
+            "SELECT content FROM chat_messages WHERE session_id=? AND role='user' AND rowid<? ORDER BY rowid DESC LIMIT 1",
+            (session_id, previous_assistant["rowid"]),
+        ).fetchone()
+
+    if not previous_user:
+        return {"type": "capture_needs_detail", "message": "Tell me what you want me to save; I don't know what 'it' refers to."}
+    statement = previous_user["content"].strip()
+    if _is_schedule_question(statement) or re.match(r"^(?:yes|yeah|yep|please)?\s*(?:save|remember|add|track)\b", statement, re.I):
+        return {"type": "capture_needs_detail", "message": "I don't have a clear unsaved task to save. Tell me the activity and when it should happen."}
+    result = _capture_chat_commitment("Remember " + statement, request_id, evidence_text=statement)
+    if result and result.get("type") == "loop_created":
+        return result
+    return {"type": "capture_needs_detail", "message": "I couldn't identify the task or date from that message. Please say what to save and when."}
+
+
+def _handle_loop_list_question(user_text: str) -> dict[str, Any] | None:
+    lower = user_text.casefold()
+    if not re.search(r"\b(show|list|tell me|what have i saved|what did i save|what do i have)\b", lower):
+        return None
+    if not re.search(r"\b(open loops?|commitments?|saved|memory|tasks?|plans?)\b", lower):
+        return None
+    with connect() as db:
+        rows = db.execute("SELECT id,title,due_at,recurrence_rule FROM loops WHERE status='open' ORDER BY due_at IS NULL,due_at,created_at DESC LIMIT 30").fetchall()
+    if not rows:
+        return {"type": "memory_list", "loops": [], "message": "There are no open commitments saved in Threadline memory."}
+    lines = []
+    for row in rows:
+        when = f" — next date {row['due_at']}" if row["due_at"] else " — no date set"
+        repeat = f"; {row['recurrence_rule']}" if row["recurrence_rule"] else ""
+        lines.append(f"• {row['title']}{when}{repeat}")
+    return {"type": "memory_list", "loops": [dict(row) for row in rows],
+            "message": "Your open commitments:\n" + "\n".join(lines)}
+
+
+def _handle_loop_schedule_update(user_text: str, session_id: str | None) -> dict[str, Any] | None:
+    """Apply a clear monthly-date correction to the loop discussed in this chat."""
+    match = re.search(
+        r"\b(?:change|move|shift|update|set)\s+(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)?\s+"
+        r"(?:to|into)\s+(\d{1,2})(?:st|nd|rd|th)?\b", user_text.casefold()
+    )
+    if not match:
+        return None
+    old_day, new_day = map(int, match.groups())
+    if not (1 <= old_day <= 31 and 1 <= new_day <= 31):
+        return {"type": "loop_update_needs_detail", "message": "Month days must be between 1 and 31. I did not change your schedule."}
+
+    with connect() as db:
+        candidate_ids: list[str] = []
+        if session_id:
+            turns = db.execute(
+                "SELECT action_json FROM chat_messages WHERE session_id=? AND role='assistant' ORDER BY rowid DESC LIMIT 12",
+                (session_id,),
+            ).fetchall()
+            for turn in turns:
+                payload = json_value(turn["action_json"], {}) or {}
+                action = payload.get("action_executed") or {}
+                if action.get("type") == "memory_schedule_lookup":
+                    candidate_ids = [item["id"] for item in action.get("matches", []) if item.get("id")]
+                    break
+        rows = db.execute(
+            "SELECT id,title,detail,due_at,recurrence_rule,evidence FROM loops WHERE status='open' "
+            "AND recurrence_rule LIKE ? ORDER BY updated_at DESC",
+            (f"FREQ=MONTHLY;BYMONTHDAY={old_day}",),
+        ).fetchall()
+        if candidate_ids:
+            scoped = [row for row in rows if row["id"] in candidate_ids]
+            if scoped:
+                rows = scoped
+        if len(rows) != 1:
+            if rows:
+                titles = ", ".join(row["title"] for row in rows)
+                return {"type": "loop_update_needs_detail", "matches": [dict(row) for row in rows],
+                        "message": f"I found more than one monthly schedule on day {old_day} ({titles}). Tell me which one to change; nothing was updated."}
+            return {"type": "loop_update_not_found", "message": f"I couldn't find an open monthly commitment on day {old_day}. Nothing was updated."}
+
+        row = rows[0]
+        due_date = _next_month_day(new_day, date.today())
+        rule = f"FREQ=MONTHLY;BYMONTHDAY={new_day}"
+        evidence = json_value(row["evidence"], []) or []
+        evidence.append({"source": "Live Assistant", "quote": user_text})
+        db.execute(
+            "UPDATE loops SET due_at=?,recurrence_rule=?,detail=?,evidence=?,updated_at=? WHERE id=?",
+            (due_date.isoformat(), rule, f"Repeats monthly on day {new_day}. Updated at the user's request.",
+             json.dumps(evidence, ensure_ascii=False), now_iso(), row["id"]),
+        )
+        db.execute("INSERT INTO activity(id,event_type,detail,created_at) VALUES(?,?,?,?)",
+                   (str(uuid4()), "loop_updated", f"Updated schedule: {row['title']} to monthly day {new_day}", now_iso()))
+
+    return {"type": "loop_updated", "loop_id": row["id"], "title": row["title"], "due_at": due_date.isoformat(),
+            "recurrence_rule": rule, "message": f"Updated '{row['title']}' to the {new_day}{'th' if new_day not in (1,2,3,21,22,23,31) else {1:'st',2:'nd',3:'rd',21:'st',22:'nd',23:'rd',31:'st'}[new_day]} of every month. Next occurrence: {due_date.isoformat()}."}
+
+
+def _handle_schedule_question(user_text: str, session_id: str | None) -> dict[str, Any] | None:
+    if not _is_schedule_question(user_text):
+        return None
+    topic_text = user_text.casefold()
+    # Resolve short follow-ups such as “when will I go?” against prior user turns.
+    topic_words = re.findall(r"[a-z0-9]+", topic_text)
+    ignored = {"when", "do", "will", "should", "can", "am", "i", "we", "you", "is", "was", "the", "a", "an", "to", "on", "at", "for", "my", "our", "need", "have", "go", "get", "does", "did", "please", "what", "date", "time", "scheduled", "supposed"}
+    terms = [word for word in topic_words if word not in ignored and len(word) > 1]
+    if not terms and session_id:
+        with connect() as db:
+            previous = db.execute("SELECT content FROM chat_messages WHERE session_id=? AND role='user' ORDER BY created_at DESC,rowid DESC LIMIT 12", (session_id,)).fetchall()
+        for item in previous:
+            if not _is_schedule_question(item["content"]):
+                continue
+            prior_terms = [word for word in re.findall(r"[a-z0-9]+", item["content"].casefold()) if word not in ignored and len(word) > 1]
+            if prior_terms:
+                terms = prior_terms
+                break
+    with connect() as db:
+        if terms:
+            clauses = " OR ".join("(lower(title) LIKE ? OR lower(detail) LIKE ? OR lower(evidence) LIKE ?)" for _ in terms)
+            args = [pattern for term in terms for pattern in (f"%{term}%", f"%{term}%", f"%{term}%")]
+            rows = db.execute(f"SELECT id,title,due_at,recurrence_rule,detail FROM loops WHERE status='open' AND ({clauses}) ORDER BY due_at IS NULL,due_at,created_at DESC LIMIT 10", args).fetchall()
+        else:
+            rows = db.execute("SELECT id,title,due_at,recurrence_rule,detail FROM loops WHERE status='open' ORDER BY due_at IS NULL,due_at,created_at DESC LIMIT 5").fetchall()
+    if not rows:
+        return {"type": "memory_schedule_lookup", "matches": [],
+                "message": "I couldn't find a saved walk or matching plan in Threadline memory. No connected calendar was checked."}
+    answers = []
+    for row in rows:
+        if row["due_at"]:
+            timing = f"next date is {row['due_at']}"
+            if row["recurrence_rule"]:
+                timing += f" (repeats: {row['recurrence_rule']})"
+        else:
+            timing = "no date or time is recorded"
+        answers.append(f"‘{row['title']}’: {timing}")
+    return {"type": "memory_schedule_lookup", "matches": [dict(row) for row in rows],
+            "message": "From your saved memory: " + "; ".join(answers) + "."}
+
+
+def _execute_agentic_action(user_text: str, context: dict[str, Any], request_id: str | None = None,
+                            session_id: str | None = None) -> dict[str, Any] | None:
     """Detect and execute autonomous actions requested by user via voice or chat."""
     lower = user_text.lower().strip()
 
-    # 1. Remind / Task creation
-    if re.search(r"\b(remind me to|don'?t let me forget to|remember to|need to|add a task to)\b", lower):
-        # Extract title
-        match = re.search(r"\b(?:remind me to|don'?t let me forget to|remember to|need to|add a task to)\s+(.+?)(?:$|\bby\b|\bat\b|\bon\b|\btomorrow\b|\bnext week\b)", lower, re.I)
-        task_title = match.group(1).strip(" .?!") if match else user_text
-        if len(task_title) > 120:
-            task_title = task_title[:117] + "..."
+    connector_patterns = {
+        "GitHub": (r"\bgithub\b", r"\bpull request\b"),
+        "Google Workspace": (r"\bgoogle\b", r"\bdrive\b", r"\bspreadsheet\b"),
+        "Slack": (r"\bslack\b",),
+        "filesystem": (r"\bread file\b", r"\blist files\b", r"\blist directory\b"),
+        "database": (r"\bquery database\b", r"\bsql query\b", r"\binspect schema\b"),
+        "web search": (r"\bsearch web\b", r"\bweb search\b", r"\bbrowse web\b", r"\blook up online\b"),
+        "WhatsApp": (r"\bwhatsapp\b",),
+        "calendar": (r"\b(google calendar|outlook calendar|sync (?:my )?calendar)\b",),
+        "desktop/game control": (r"\b(play|game|chess|control my computer|click on my screen)\b",),
+    }
+    requested_connector = next((label for label, patterns in connector_patterns.items()
+                                if any(re.search(pattern, lower) for pattern in patterns)), None)
+    if requested_connector:
+        active_tools = [tool for tool in get_all_available_tools()
+                        if tool.get("category") == "mcp_connector" and tool.get("enabled")
+                        and (requested_connector.casefold() in tool.get("connector_name", "").casefold()
+                             or requested_connector.casefold() in tool.get("name", "").casefold())]
+        if not active_tools:
+            return {"type": "connector_unconfigured", "message":
+                    f"No verified {requested_connector} connector is available. Add a real MCP server in Connector Studio and complete its handshake first. No message, calendar event, game move, or external action was performed."}
+        # Let the model choose only from the tool schemas returned by the live MCP handshake.
+        return None
 
-        # Date heuristic
-        due_at = None
-        if "tomorrow" in lower:
-            due_at = (date.today() + timedelta(days=1)).isoformat()
-        elif "today" in lower or "tonight" in lower:
-            due_at = date.today().isoformat()
-        elif "next week" in lower:
-            due_at = (date.today() + timedelta(days=7)).isoformat()
+    deleted = _handle_loop_deletion(user_text)
+    if deleted:
+        return deleted
 
-        loop_id = "loop_live_" + uuid4().hex[:8]
-        t_now = now_iso()
-        with connect() as db:
-            db.execute(
-                """INSERT INTO loops(id, title, detail, kind, status, due_at, confidence, evidence, created_at, updated_at)
-                   VALUES(?, ?, ?, 'task', 'open', ?, 0.95, ?, ?, ?)""",
-                (loop_id, task_title.capitalize(), f"Created via Live Voice/Chat: {user_text}", due_at, json.dumps([{"source": "Live Assistant", "quote": user_text}]), t_now, t_now)
-            )
-            db.execute(
-                "INSERT INTO activity(id, event_type, detail, created_at) VALUES(?, 'loop_created', ?, ?)",
-                (str(uuid4()), f"Added commitment: {task_title}", t_now)
-            )
+    listed = _handle_loop_list_question(user_text)
+    if listed:
+        return listed
 
-        return {
-            "type": "loop_created",
-            "title": task_title.capitalize(),
-            "due_at": due_at,
-            "message": f"I've added '{task_title.capitalize()}' to your open loops{f' due {due_at}' if due_at else ''}."
-        }
+    updated = _handle_loop_schedule_update(user_text, session_id)
+    if updated:
+        return updated
+
+    lookup = _handle_schedule_question(user_text, session_id)
+    if lookup:
+        return lookup
+
+    contextual_save = _handle_contextual_save(user_text, session_id, request_id)
+    if contextual_save:
+        return contextual_save
+
+    # 1. Explicit task/event capture is handled locally and persisted in SQLite.
+    capture = _capture_chat_commitment(user_text, request_id)
+    if capture:
+        return capture
 
     # 2. Scam triage
     if re.search(r"\b(is this a scam|suspicious message|check this text|check this email|scam check)\b", lower):
@@ -167,214 +556,101 @@ def _execute_agentic_action(user_text: str, context: dict[str, Any]) -> dict[str
             "message": f"You have {len(loops)} active commitments. {horizon.get('morning_recommendation', 'Everything is steady.')}"
         }
 
-    # 5. GitHub MCP Connector Tool
-    if "github" in lower or re.search(r"\b(pull request|repo issues|github issues|github pr)\b", lower):
-        m = re.search(r"(?:search (?:github )?(?:for )?|issues (?:about|on|for) )(.+)", lower)
-        query = m.group(1).strip(" .?!") if m else "bug"
-        res = execute_universal_tool("github.search_issues", {"query": query, "repo": "workspace/core"})
-        return {
-            "type": "tool_executed",
-            "tool_name": "github.search_issues",
-            "connector": "GitHub MCP",
-            "args": {"query": query},
-            "output": res.get("result"),
-            "message": f"Connected to GitHub MCP: Found {res.get('result', {}).get('total_count', 0)} matching issue(s) for '{query}'."
-        }
-
-    # 6. Google Workspace MCP Connector Tool
-    if "google" in lower or re.search(r"\b(gsuite|google docs|google sheets|gdoc|gsheet|drive files)\b", lower):
-        m = re.search(r"(?:search (?:docs|gsuite|drive) (?:for )?|find document )(.+)", lower)
-        query = m.group(1).strip(" .?!") if m else "notes"
-        res = execute_universal_tool("gsuite.search_docs", {"query": query})
-        docs = res.get("result", {}).get("matched_documents", [])
-        return {
-            "type": "tool_executed",
-            "tool_name": "gsuite.search_docs",
-            "connector": "Google Workspace MCP",
-            "args": {"query": query},
-            "output": docs,
-            "message": f"Connected to Google Workspace: Found {len(docs)} matching document(s) in Drive."
-        }
-
-    # 7. Slack Team Hub MCP Tool
-    if "slack" in lower:
-        m = re.search(r"(?:search slack (?:for )?|slack messages about )(.+)", lower)
-        query = m.group(1).strip(" .?!") if m else "general"
-        res = execute_universal_tool("slack.search_messages", {"query": query, "channel": "general"})
-        msgs = res.get("result", {}).get("messages", [])
-        return {
-            "type": "tool_executed",
-            "tool_name": "slack.search_messages",
-            "connector": "Slack MCP",
-            "args": {"query": query},
-            "output": msgs,
-            "message": f"Connected to Slack MCP: Found {len(msgs)} recent message(s) in #general matching '{query}'."
-        }
-
-    # 8. Local Filesystem MCP Tool
-    if re.search(r"\b(read file|inspect file|list files|list directory|show files)\b", lower):
-        if "list" in lower:
-            res = execute_universal_tool("fs.list_directory", {"path": "./data"})
-            files = res.get("result", {}).get("files", [])
-            return {
-                "type": "tool_executed",
-                "tool_name": "fs.list_directory",
-                "connector": "Filesystem MCP",
-                "args": {"path": "./data"},
-                "output": files,
-                "message": f"Filesystem MCP: Listed {len(files)} file(s) in workspace data directory."
-            }
-        else:
-            m = re.search(r"read file\s+([a-zA-Z0-9_./\-]+)", lower)
-            fname = m.group(1).strip() if m else "README.md"
-            res = execute_universal_tool("fs.read_file", {"path": fname})
-            return {
-                "type": "tool_executed",
-                "tool_name": "fs.read_file",
-                "connector": "Filesystem MCP",
-                "args": {"path": fname},
-                "output": res.get("result"),
-                "message": f"Filesystem MCP: Read {res.get('result', {}).get('length', 0)} characters from '{fname}'."
-            }
-
-    # 9. Database Inspector MCP Tool
-    if re.search(r"\b(query database|sql query|inspect schema|database table)\b", lower):
-        res = execute_universal_tool("db.inspect_schema", {"table_name": "loops"})
-        return {
-            "type": "tool_executed",
-            "tool_name": "db.inspect_schema",
-            "connector": "Database MCP",
-            "args": {"table": "loops"},
-            "output": res.get("result"),
-            "message": f"Database MCP: Inspected schema for table 'loops'. Columns: {', '.join(res.get('result', {}).get('columns', []))}."
-        }
-
-    # 10. Web Knowledge Search Connector
-    if re.search(r"\b(search web for|web search|look up online|browse web)\b", lower):
-        m = re.search(r"(?:search web for|web search|look up online|browse web)\s+(.+)", lower)
-        q = m.group(1).strip(" .?!") if m else "technology"
-        res = execute_universal_tool("web.search", {"query": q})
-        return {
-            "type": "tool_executed",
-            "tool_name": "web.search",
-            "connector": "Web Search Connector",
-            "args": {"query": q},
-            "output": res.get("result", {}).get("snippets", []),
-            "message": f"Web Knowledge Connector: Retrieved top search citations for '{q}'."
-        }
-
-    # 11. Screen Perception / Active Window Tool
-    if re.search(r"\b(what('?s| is) (?:on my screen|open)|active window|foreground app|what am i doing)\b", lower):
-        win = get_native_foreground_window()
-        return {
-            "type": "screen_perceived",
-            "tool_name": "os.inspect_foreground_window",
-            "connector": "Win32 Introspection",
-            "window": win,
-            "message": f"Active foreground desktop window: '{win.get('window_title')}' ({win.get('process_name', 'native')}, PID {win.get('pid', 'system')})."
-        }
-
-    # 12. Synthesize New Tool on Demand
-    if re.search(r"\b(synthesize (?:a )?tool|create (?:a )?tool called|program a tool)\b", lower):
-        m = re.search(r"(?:synthesize (?:a )?tool|create (?:a )?tool called|program a tool)\s+([a-z0-9_.]+)", lower)
-        tname = m.group(1).strip() if m else "custom.util_" + uuid4().hex[:6]
-        res = synthesize_tool(SynthesizeToolRequest(
-            name=tname,
-            description=f"Synthesized on demand from prompt: {user_text}",
-            operation_type="computation"
-        ))
-        return {
-            "type": "tool_synthesized",
-            "tool_name": res["name"],
-            "connector": "Self-Extension Studio",
-            "output": res["manifest"],
-            "message": f"Synthesized and sandbox-verified new tool '{res['name']}'. Dynamically injected into active TOOL_MANIFESTS."
-        }
-
-    # 13. Computer-Use Agent (Device Control: Filesystem, WhatsApp/Messaging, Turn-based Games)
-    if re.search(r"\b(create (?:a )?(?:[a-z0-9_-]+ )*(?:folder|directory|workspace|project)|make a folder|open whatsapp|chat with|send (?:a )?whatsapp|play (?:a )?(?:[a-z0-9_-]+ )*(?:game|chess|match|turn)|play with my friend|turn-based)\b", lower):
-        category = "general"
-        if any(w in lower for w in ["folder", "directory", "workspace", "project"]):
-            category = "filesystem"
-        elif any(w in lower for w in ["whatsapp", "chat", "message"]):
-            category = "messaging"
-        elif any(w in lower for w in ["play", "game", "chess", "match", "turn-based"]):
-            category = "game"
-
-        res = execute_device_goal_engine(user_text, task_category=category, autonomy_level=1)
-        return {
-            "type": "device_agent_executed",
-            "tool_name": f"device.{category}",
-            "connector": "Computer-Use Substrate",
-            "rung_used": res.get("rung_used"),
-            "verified": res.get("verified"),
-            "output": res,
-            "message": res.get("message") or f"Executed computer-use task via {res.get('rung_used')} with full verification."
-        }
-
     return None
 
 
-def _call_nemotron_conversational(user_message: str, history: list[ChatMessage], context: dict[str, Any]) -> str | None:
-    """Call Nemotron Token Factory with full workspace context and conversational instructions."""
-    if not API_KEY:
+def _workflow_request(message: str) -> tuple[str, bool] | None:
+    """Recognize a direct request to create or revise a reusable workflow/skill."""
+    text = re.sub(r"\s+", " ", message).strip()
+    if not re.search(r"\b(create|build|make|design|generate|revise|update)\b", text, re.I):
         return None
-
-    # Compact context representation
-    loops_str = "\n".join([f"- {l['title']} (Due: {l.get('due_at') or 'No date'})" for l in context["open_loops"][:8]]) or "No current open commitments."
-    available_tools = get_all_available_tools()
-    tools_summary = ", ".join([f"{t['name']} ({t.get('connector_name', 'native')})" for t in available_tools[:12]])
-
-    system_prompt = (
-        f"You are Threadline Sovereign Delegate, a personal autonomous AI operating directly on the user's device. "
-        f"Today is {context['day_of_week']}, {context['today']}. "
-        f"User Context:\n"
-        f"- Active Commitments & Open Loops:\n{loops_str}\n"
-        f"- Workload Status: {context['horizon_summary']}\n"
-        f"- Pending Action Approvals: {context['pending_actions']}\n"
-        f"- Connected Tools & MCP Servers ({len(available_tools)} total): {tools_summary}\n\n"
-        f"Guidelines:\n"
-        f"1. Be concise, warm, helpful, and natural (like Gemini Live or ChatGPT voice).\n"
-        f"2. Answer user questions directly. You have access to GitHub, Google Workspace, Slack, Filesystem, Database, and Web Search MCP connectors.\n"
-        f"3. Offer actionable next steps. Keep spoken responses fluid and easy to listen to.\n"
-        f"4. If the user shares information or promises, acknowledge and confirm that you have tracked it."
-    )
-
-    messages = [{"role": "system", "content": system_prompt}]
-    for msg in history[-6:]:  # Keep recent conversational context
-        messages.append({"role": msg.role, "content": msg.content})
-    messages.append({"role": "user", "content": user_message})
-
-    request_body = {
-        "model": NANO_MODEL,
-        "messages": messages,
-        "temperature": 0.4,
-        "max_tokens": 800,
-        "chat_template_kwargs": {"enable_thinking": False},
-    }
-
-    try:
-        body_bytes = json.dumps(request_body, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            f"{TOKEN_FACTORY_BASE_URL}/chat/completions",
-            data=body_bytes,
-            headers={"Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        return data["choices"][0]["message"]["content"].strip()
-    except Exception as exc:
-        # Fallback to local intelligence
+    if not re.search(r"\b(workflow|skill|automation|agent workflow|agent)\b", text, re.I):
         return None
+    name_match = re.search(r"\b(?:called|named)\s+['\"]?([^'\".!?]{2,80})", text, re.I)
+    name = name_match.group(1).strip() if name_match else "Chat-created skill"
+    return name[:100], True
+
+
+def _external_task_label(message: str) -> str | None:
+    """Identify common third-party/device tasks that must be compiled via MCP approval."""
+    text = message.casefold()
+    if re.search(r"\b(whatsapp|telegram|slack|send (?:a )?message|text (?:him|her|them|me))\b", text):
+        return "messaging"
+    if re.search(r"\b(google calendar|outlook calendar|sync (?:my )?calendar)\b", text):
+        return "calendar"
+    if re.search(r"\b(play|game|chess|game move|move in)\b", text):
+        return "game or desktop control"
+    if re.search(r"\b(github|pull request|google docs|google drive|slack|search web|web search|read file|list files|query database|sql query)\b", text):
+        return "connected MCP action"
+    return None
 
 
 @router.post("/chat")
 def live_chat_interaction(body: LiveChatRequest):
+    session_id = body.session_id
+    now = now_iso()
+    with connect() as db:
+        if session_id:
+            exists = db.execute("SELECT id FROM chat_sessions WHERE id=?", (session_id,)).fetchone()
+            if not exists:
+                raise HTTPException(404, "Chat session not found. Start a new conversation and retry.")
+        else:
+            session_id = "chat_" + uuid4().hex[:16]
+            db.execute("INSERT INTO chat_sessions(id,title,created_at,updated_at) VALUES(?,?,?,?)",
+                       (session_id, "New conversation", now, now))
+        if body.request_id:
+            cached = db.execute("SELECT action_json FROM chat_messages WHERE session_id=? AND request_id=? AND role='assistant'", (session_id, body.request_id)).fetchone()
+            if cached:
+                result = json_value(cached["action_json"], {}) or {}
+                return {**result, "session_id": session_id, "replayed": True}
+    body.session_id = session_id
+    _persist_chat_message(session_id, "user", body.message, body.request_id)
+    result = _process_live_chat(body)
+    _persist_chat_message(session_id, "assistant", result.get("reply", ""), body.request_id,
+                          result.get("model_used"), result)
+    result["session_id"] = session_id
+    return result
+
+
+def _process_live_chat(body: LiveChatRequest):
     """Universal Conversational & Voice Interaction Endpoint.
     Acts as the single point of entry, dispatching across all 5 Sovereign pillars."""
+    workflow_request = _workflow_request(body.message)
+    external_task = _external_task_label(body.message)
+    if external_task and not workflow_request:
+        terms = {"messaging": ("whatsapp", "telegram", "slack", "message", "messag", "send"),
+                 "calendar": ("calendar", "event", "schedule"),
+                 "game or desktop control": ("game", "chess", "desktop", "computer", "playwright"),
+                 "connected MCP action": ("",)}[external_task]
+        candidates = [tool for tool in get_all_available_tools()
+                      if tool.get("category") == "mcp_connector" and tool.get("enabled")
+                      and any(term in (tool.get("connector_name", "") + " " + tool.get("name", "")).casefold()
+                              for term in terms)]
+        if not candidates:
+            detail = f"No verified MCP connector is available for {external_task}. Configure a real server in Connector Studio first; no external action was performed."
+            return {"reply": detail, "voice_summary": detail, "action_executed": {"type": "connector_unconfigured", "message": detail},
+                    "model_used": "Threadline connector preflight", "suggestions": ["Open Connector Studio", "Describe a local task"]}
+        workflow_request = ("Chat-created " + external_task + " skill", True)
+    if workflow_request:
+        name, save_as_skill = workflow_request
+        try:
+            preview = compile_preview(CompilePreviewRequest(
+                request=body.message, name=name, save_as_skill=save_as_skill,
+            ))
+            return {
+                "reply": "I prepared the workflow from your message. Review the exact redacted request below and confirm before it is sent to Nebius. After it is compiled, the workflow will be saved locally for inspection.",
+                "voice_summary": "I prepared a workflow. Review and confirm the request in chat.",
+                "action_executed": {"type": "workflow_compile_preview", **preview},
+                "model_used": "Threadline workflow compiler preflight",
+                "suggestions": ["Create another workflow", "Show my open commitments"],
+            }
+        except HTTPException as exc:
+            detail = exc.detail if isinstance(exc.detail, str) else "Workflow preview could not be created."
+            return {"reply": detail, "voice_summary": detail, "action_executed": None,
+                    "model_used": "Threadline workflow compiler", "suggestions": ["Show my open commitments"]}
+
     context = get_user_context_snapshot()
-    action_result = _execute_agentic_action(body.message, context)
+    action_result = _execute_agentic_action(body.message, context, body.request_id, body.session_id)
 
     # If action was taken directly
     if action_result:
@@ -389,23 +665,11 @@ def live_chat_interaction(body: LiveChatRequest):
             "voice_summary": voice_text,
             "action_executed": action_result,
             "model_used": "Threadline Sovereign Substrate",
-            "suggestions": ["What else is due this week?", "Review pending approvals", "Capture active window"]
+            "suggestions": ["Show my open commitments", "When is my next walk?", "Delete a mistaken commitment"]
         }
 
-    # Try Nemotron cloud model via Token Factory
-    nemotron_reply = _call_nemotron_conversational(body.message, body.history, context)
-    if nemotron_reply:
-        # Generate clean voice audio summary
-        voice_summary = nemotron_reply[:250].split("\n")[0].strip()
-        return {
-            "reply": nemotron_reply,
-            "voice_summary": voice_summary,
-            "action_executed": None,
-            "model_used": "NVIDIA Nemotron 3.5 Lightning",
-            "suggestions": ["Tell me about my schedule", "Draft a quick follow-up", "Start ambient capture"]
-        }
-
-    # Intelligent local fallback response
+    # Chat never silently sends user text, history, or memory to a remote model.
+    # Nemotron is reached only through an explicit preview/confirm workflow or scan.
     lower = body.message.lower()
     if any(greet in lower for greet in ["hello", "hi", "hey", "good morning", "good afternoon"]):
         reply = (
@@ -414,14 +678,13 @@ def live_chat_interaction(body: LiveChatRequest):
         )
     elif "status" in lower or "who are you" in lower or "what can you do" in lower:
         reply = (
-            "I'm your Sovereign Delegate OS assistant. I can listen to your voice or text, capture commitments across your apps, "
-            "draft messages with mathematical risk control, forecast your upcoming 7-day schedule, synthesize custom tools, and triage suspicious messages."
+            "I'm Threadline. I can save commitments from chat, review the local open-loop list, prepare workflow previews, and triage suspicious text locally. "
+            "Configured integrations are only available after their MCP server passes a real connection check."
         )
     else:
         reply = (
-            f"Understood. I've noted that in your sovereign context. Based on your current workspace, "
-            f"you have {len(context['open_loops'])} open loop(s) and {context['pending_actions']} pending review item(s). "
-            f"Would you like me to organize this into a plan or check your upcoming deadlines?"
+            "I haven't saved that as a commitment. Say 'yes' or 'save it' and I'll save this commitment; "
+            f"say 'no' to leave it out. Your local memory has {len(context['open_loops'])} open commitment(s)."
         )
 
     return {
@@ -429,5 +692,5 @@ def live_chat_interaction(body: LiveChatRequest):
         "voice_summary": reply,
         "action_executed": None,
         "model_used": "Threadline Local Intelligence",
-        "suggestions": ["Show my open commitments", "Draft follow-up email", "Check for bottlenecks"]
+        "suggestions": ["Show my open commitments", "When is my next walk?", "Create a workflow for a repeated task"]
     }

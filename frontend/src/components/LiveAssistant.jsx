@@ -12,6 +12,7 @@ import {
   Flame,
   Folder,
   Globe,
+  History,
   Layers,
   Link2,
   Maximize2,
@@ -36,14 +37,19 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, post } from '../api';
 import './LiveAssistant.css';
 
-export function LiveAssistant({ isOpen, onClose, setToast }) {
-  const [messages, setMessages] = useState([
-    {
-      role: 'assistant',
-      content: "Hello! I'm your Sovereign Delegate. I'm connected to your workspace memory and apps. What would you like to capture, review, or do?",
-      model: 'Threadline Sovereign Substrate',
-    },
-  ]);
+const WELCOME_MESSAGE = {
+  role: 'assistant',
+  content: "Hello! I'm Threadline. I can capture commitments, review local memory, and prepare workflows. What would you like to do?",
+  model: 'Threadline Local Assistant',
+};
+
+export function LiveAssistant({ isOpen, onClose, setToast, onMemoryChange }) {
+  const [messages, setMessages] = useState([WELCOME_MESSAGE]);
+  const [sessionId, setSessionId] = useState(() => { try { return localStorage.getItem('threadline.live.sessionId'); } catch { return null; } });
+  const sessionRef = useRef(sessionId);
+  const [sessions, setSessions] = useState([]);
+  const [showHistory, setShowHistory] = useState(false);
+  const [restoringChat, setRestoringChat] = useState(false);
   const [input, setInput] = useState('');
   const [isListening, setIsListening] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
@@ -51,19 +57,19 @@ export function LiveAssistant({ isOpen, onClose, setToast }) {
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [continuousCapture, setContinuousCapture] = useState(false);
   const [copiedId, setCopiedId] = useState(null);
+  const [workflowConsents, setWorkflowConsents] = useState({});
+  const [workflowBusyId, setWorkflowBusyId] = useState(null);
+  const [externalApprovals, setExternalApprovals] = useState({});
+  const [externalBusyIndex, setExternalBusyIndex] = useState(null);
   const [showConnectors, setShowConnectors] = useState(false);
   const [connectors, setConnectors] = useState([]);
   const [allTools, setAllTools] = useState([]);
   const [suggestions, setSuggestions] = useState([
-    "What's due this week?",
-    'Create project workspace with README',
-    'Open WhatsApp and chat with Jordan',
-    'Play turn-based chess with Jordan',
-    'Search GitHub for open issues',
-    'Search Google docs for proposal',
-    'Read file README.md',
-    'Inspect database schema',
-    'Search web for Nemotron 3.5',
+    'When is my next walk?',
+    'Show my open commitments',
+    'Remember I go for a walk every morning',
+    'What have I saved?',
+    'Create a workflow for a weekly review',
     'Is this message a scam?',
   ]);
 
@@ -75,8 +81,58 @@ export function LiveAssistant({ isOpen, onClose, setToast }) {
     if (isOpen) {
       api('/connectors/').then(setConnectors).catch(() => []);
       api('/connectors/all_tools').then((d) => setAllTools(d.tools || [])).catch(() => []);
+      let cancelled = false;
+      const restore = async () => {
+        setRestoringChat(true);
+        try {
+          let available = await api('/live/sessions');
+          let activeId = sessionRef.current;
+          if (!activeId || !available.some(item => item.id === activeId)) activeId = available[0]?.id;
+          if (!activeId) {
+            const created = await post('/live/sessions');
+            activeId = created.session_id;
+            available = [created, ...available];
+          }
+          const thread = await api(`/live/sessions/${activeId}`);
+          if (cancelled) return;
+          sessionRef.current = activeId;
+          setSessionId(activeId);
+          try { localStorage.setItem('threadline.live.sessionId', activeId); } catch {}
+          setSessions(available);
+          setMessages(thread.messages.length ? thread.messages : [WELCOME_MESSAGE]);
+        } catch (error) {
+          if (!cancelled) setToast(`Couldn't restore chat history: ${error.message}`);
+        } finally {
+          if (!cancelled) setRestoringChat(false);
+        }
+      };
+      restore();
+      return () => { cancelled = true; };
     }
   }, [isOpen]);
+
+  const activateSession = async (id) => {
+    try {
+      const thread = await api(`/live/sessions/${id}`);
+      sessionRef.current = id;
+      setSessionId(id);
+      try { localStorage.setItem('threadline.live.sessionId', id); } catch {}
+      setMessages(thread.messages.length ? thread.messages : [WELCOME_MESSAGE]);
+      setShowHistory(false);
+    } catch (error) { setToast(`Couldn't open conversation: ${error.message}`); }
+  };
+
+  const startNewConversation = async () => {
+    try {
+      const created = await post('/live/sessions');
+      sessionRef.current = created.session_id;
+      setSessionId(created.session_id);
+      try { localStorage.setItem('threadline.live.sessionId', created.session_id); } catch {}
+      setSessions(current => [created, ...current]);
+      setMessages([WELCOME_MESSAGE]);
+      setShowHistory(false);
+    } catch (error) { setToast(`Couldn't start a new conversation: ${error.message}`); }
+  };
 
   // Auto-scroll chat feed
   useEffect(() => {
@@ -165,12 +221,12 @@ export function LiveAssistant({ isOpen, onClose, setToast }) {
     }
   };
 
-  // Toggle Continuous Capture (Gemini Live Mode)
+  // Toggle the browser's speech-recognition loop; this is not Gemini Live.
   const toggleContinuousCapture = () => {
     const nextState = !continuousCapture;
     setContinuousCapture(nextState);
     if (nextState) {
-      setToast('Continuous Capture active. Speak naturally; the AI listens and speaks back.');
+      setToast('Microphone capture is on. Browser speech recognition sends each transcript to Threadline.');
       if (!isListening && recognitionRef.current) {
         try {
           recognitionRef.current.start();
@@ -187,19 +243,30 @@ export function LiveAssistant({ isOpen, onClose, setToast }) {
   // Send message to live assistant
   const handleSendMessage = async (textToSend) => {
     const content = textToSend || input;
-    if (!content.trim()) return;
+    if (!content.trim() || restoringChat) return;
 
     const userMsg = { role: 'user', content: content.trim() };
     setMessages((prev) => [...prev, userMsg]);
     setInput('');
     setIsThinking(true);
+    const requestId = globalThis.crypto?.randomUUID?.() || `chat-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 
     try {
+      let activeSessionId = sessionRef.current;
+      if (!activeSessionId) {
+        const created = await post('/live/sessions');
+        activeSessionId = created.session_id;
+        sessionRef.current = activeSessionId;
+        setSessionId(activeSessionId);
+        try { localStorage.setItem('threadline.live.sessionId', activeSessionId); } catch {}
+      }
       const historyPayload = messages.slice(-6).map((m) => ({ role: m.role, content: m.content }));
       const res = await post('/live/chat', {
         message: content.trim(),
         history: historyPayload,
         continuous_mode: continuousCapture,
+        request_id: requestId,
+        session_id: activeSessionId,
       });
 
       const assistantMsg = {
@@ -211,6 +278,9 @@ export function LiveAssistant({ isOpen, onClose, setToast }) {
       };
 
       setMessages((prev) => [...prev, assistantMsg]);
+      if (res.session_id) sessionRef.current = res.session_id;
+      api('/live/sessions').then(setSessions).catch(() => {});
+      if (['loop_created', 'loop_deleted'].includes(res.action_executed?.type)) onMemoryChange?.();
       if (res.suggestions?.length > 0) {
         setSuggestions(res.suggestions);
       }
@@ -233,6 +303,54 @@ export function LiveAssistant({ isOpen, onClose, setToast }) {
     }
   };
 
+  const confirmChatWorkflow = async (previewId, messageIndex) => {
+    if (!workflowConsents[previewId]) return;
+    setWorkflowBusyId(previewId);
+    try {
+      const result = await post('/workflows/compile/confirm', { preview_id: previewId, confirmed: true });
+      setMessages(current => current.map((message, index) => index === messageIndex
+        ? {
+            ...message,
+            content: result.compiled
+              ? `Workflow “${result.workflow.name}” was compiled and saved as a reusable skill. Review and approve its run separately before it performs local writes.`
+              : (result.message || 'The workflow did not pass validation.'),
+            action_executed: { ...message.action_executed, result, completed: true },
+          }
+        : message));
+    } catch (error) {
+      setMessages(current => current.map((message, index) => index === messageIndex
+        ? { ...message, content: `Workflow compilation failed: ${error.message}` }
+        : message));
+    } finally {
+      setWorkflowBusyId(null);
+      setWorkflowConsents(current => ({ ...current, [previewId]: false }));
+    }
+  };
+
+  const confirmExternalTool = async (tool, messageIndex) => {
+    if (!externalApprovals[messageIndex]) return;
+    setExternalBusyIndex(messageIndex);
+    try {
+      const result = await post('/connectors/call_tool', {
+        tool_name: tool.tool_name,
+        connector_id: tool.connector_id,
+        args: tool.args || {},
+        source_caller: 'live_assistant',
+        confirmed: true,
+      });
+      setMessages(current => current.map((message, index) => index === messageIndex
+        ? { ...message, content: result.success === false ? 'The connected MCP server reported an error.' : `Completed ${tool.tool_name} through ${result.connector_name}.`, action_executed: { ...message.action_executed, output: result, approval_completed: true } }
+        : message));
+    } catch (error) {
+      setMessages(current => current.map((message, index) => index === messageIndex
+        ? { ...message, content: `External tool call failed: ${error.message}`, action_executed: { ...message.action_executed, approval_completed: true } }
+        : message));
+    } finally {
+      setExternalBusyIndex(null);
+      setExternalApprovals(current => ({ ...current, [messageIndex]: false }));
+    }
+  };
+
   const copyToClipboard = (text, id) => {
     navigator.clipboard?.writeText(text);
     setCopiedId(id);
@@ -252,7 +370,7 @@ export function LiveAssistant({ isOpen, onClose, setToast }) {
             </div>
             <div>
               <h3>Sovereign Live Assistant</h3>
-              <span>NVIDIA Nemotron 3.5 & Sovereign Substrate</span>
+              <span>Local Threadline chat · Nemotron for confirmed workflows</span>
             </div>
           </div>
           <div className="live-header-actions">
@@ -276,43 +394,55 @@ export function LiveAssistant({ isOpen, onClose, setToast }) {
             </button>
             <button
               className={`live-icon-btn ${continuousCapture ? 'active' : ''}`}
-              title={continuousCapture ? 'Stop continuous capture' : 'Start continuous capture (Gemini Live)'}
+              title={continuousCapture ? 'Stop browser microphone capture' : 'Start browser microphone capture'}
               onClick={toggleContinuousCapture}
             >
               <Radio size={15} />
             </button>
             <button
-              className="live-icon-btn"
-              title="Clear conversation"
-              onClick={() => {
-                setMessages([
-                  {
-                    role: 'assistant',
-                    content: "Conversation reset. I'm ready for your next request.",
-                    model: 'Threadline Sovereign Substrate',
-                  },
-                ]);
-              }}
+              className={`live-icon-btn ${showHistory ? 'active' : ''}`}
+              title="Conversation history"
+              onClick={() => { api('/live/sessions').then(setSessions).catch(() => {}); setShowHistory(value => !value); }}
             >
-              <RotateCcw size={15} />
+              <History size={15} />
             </button>
+            <button className="live-icon-btn" title="Start a new conversation; previous chats are kept" onClick={startNewConversation}><RotateCcw size={15} /></button>
             <button className="live-icon-btn" title="Close" onClick={onClose}>
               <X size={17} />
             </button>
           </div>
         </header>
 
+        {showHistory && (
+          <div className="chat-history-popover">
+            <div className="chat-history-title">Saved conversations</div>
+            {sessions.length ? sessions.map(item => (
+              <button key={item.id} className={`chat-history-item ${item.id === sessionId ? 'current' : ''}`} onClick={() => activateSession(item.id)}>
+                <span>{item.title || 'New conversation'}</span>
+                <small>{new Date(item.updated_at).toLocaleString()}</small>
+              </button>
+            )) : <div className="chat-history-empty">No saved conversations yet.</div>}
+          </div>
+        )}
+
         {/* Connected Tools & MCP Tray */}
         {showConnectors && (
           <div style={{ padding: '12px 18px', background: '#101712', borderBottom: '1px solid #1f2c22' }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
               <span style={{ font: '600 8px var(--mono)', color: '#88a88e', letterSpacing: '0.6px' }}>
-                CONNECTED MCP SERVERS & APP TOOLS ({allTools.length} AVAILABLE)
+                VERIFIED MCP TOOLS ({allTools.filter(t => t.category === 'mcp_connector' && t.enabled).length})
               </span>
-              <span style={{ fontSize: 8, color: '#68826c' }}>{connectors.length} CONNECTORS ACTIVE</span>
+              <span style={{ fontSize: 8, color: '#68826c' }}>
+                {allTools.filter(t => t.category === 'built_in' && t.enabled).length} LOCAL TOOLS · {connectors.filter(c => c.status === 'connected' && c.enabled).length} EXTERNAL CONNECTORS ACTIVE
+              </span>
             </div>
+            {connectors.filter(c => c.status === 'connected' && c.enabled).length === 0 && (
+              <div style={{ marginBottom: 8, color: '#91a693', fontSize: 9, lineHeight: 1.5 }}>
+                No external MCP server has completed a handshake yet. Threadline's built-in local tools still work; configure a real server in Delegate &gt; Connectors to add external apps. Example connector cards are not live integrations.
+              </div>
+            )}
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', maxHeight: 85, overflowY: 'auto' }}>
-              {allTools.map((t) => (
+              {allTools.filter((t) => t.category === 'mcp_connector' && t.enabled && t.annotations?.readOnlyHint === true).map((t) => (
                 <button
                   key={t.name}
                   onClick={() => handleSendMessage(`Run ${t.name}`)}
@@ -399,8 +529,27 @@ export function LiveAssistant({ isOpen, onClose, setToast }) {
               <div className="live-msg-bubble">
                 <div>{msg.content}</div>
 
-                {/* Autonomous Action Badges */}
-                {msg.action_executed && (
+                {msg.action_executed?.type === 'workflow_compile_preview' && (
+                  <div className="live-action-badge-card" style={{ marginTop: 10, display: 'block' }}>
+                    {msg.action_executed.completed ? (
+                      <div style={{ fontSize: 10, lineHeight: 1.5 }}>Compilation {msg.action_executed.result?.compiled ? 'succeeded and the skill is saved locally.' : 'did not produce a valid workflow.'} Run it only after reviewing its separate simulation and approval.</div>
+                    ) : <>
+                      <strong>Review the exact request before sending it to Nebius</strong>
+                      <div style={{ fontSize: 9, opacity: 0.8, margin: '4px 0 8px' }}>Only the redacted task and workflow schema/tools are sent. Sources and memory are excluded.</div>
+                      <pre style={{ margin: '4px 0 8px', padding: 8, background: '#0e1510', border: '1px solid #1e2e22', borderRadius: 4, font: '8px var(--mono)', color: '#97b89c', maxHeight: 180, overflow: 'auto' }}>{msg.action_executed.payload}</pre>
+                      <label style={{ display: 'flex', gap: 6, alignItems: 'flex-start', fontSize: 9, marginBottom: 8 }}>
+                        <input type="checkbox" checked={!!workflowConsents[msg.action_executed.preview_id]} onChange={event => setWorkflowConsents(current => ({ ...current, [msg.action_executed.preview_id]: event.target.checked }))} />
+                        I reviewed this payload and approve sending it to Nebius Token Factory to create the skill.
+                      </label>
+                      <button className="button button-primary" disabled={!workflowConsents[msg.action_executed.preview_id] || workflowBusyId === msg.action_executed.preview_id} onClick={() => confirmChatWorkflow(msg.action_executed.preview_id, i)}>
+                        {workflowBusyId === msg.action_executed.preview_id ? 'Compiling…' : 'Confirm and save skill'}
+                      </button>
+                    </>}
+                  </div>
+                )}
+
+                {/* Action receipts */}
+                {msg.action_executed && msg.action_executed.type !== 'workflow_compile_preview' && (
                   <div className="live-action-badge-card">
                     <div className="live-action-badge-left" style={{ width: '100%' }}>
                       {msg.action_executed.type === 'loop_created' && <Calendar size={14} color="#94d88e" />}
@@ -430,7 +579,14 @@ export function LiveAssistant({ isOpen, onClose, setToast }) {
                           )}
                         </div>
                         <div style={{ fontSize: 9, opacity: 0.85, marginTop: 2 }}>
-                          {msg.action_executed.message || 'Action executed successfully in sovereign workspace.'}
+                        {msg.action_executed.message || 'Action result recorded.'}
+                        {msg.action_executed.type === 'hermes_tool_executed' && msg.action_executed.output?.approval_required && !msg.action_executed.approval_completed && (
+                          <div style={{ marginTop: 8 }}>
+                            <pre style={{ padding: 7, background: '#0e1510', borderRadius: 4, font: '8px var(--mono)', maxHeight: 120, overflow: 'auto' }}>{JSON.stringify({ server: msg.action_executed.output.connector_name, tool: msg.action_executed.output.tool_name, arguments: msg.action_executed.output.args }, null, 2)}</pre>
+                            <label style={{ display: 'flex', gap: 6, fontSize: 9, margin: '6px 0' }}><input type="checkbox" checked={!!externalApprovals[i]} onChange={event => setExternalApprovals(current => ({ ...current, [i]: event.target.checked }))} />I reviewed these arguments and approve sending them to this MCP server.</label>
+                            <button className="button button-primary" disabled={!externalApprovals[i] || externalBusyIndex === i} onClick={() => confirmExternalTool(msg.action_executed.output, i)}>{externalBusyIndex === i ? 'Calling…' : 'Approve and run'}</button>
+                          </div>
+                        )}
                         </div>
                         {msg.action_executed.output && (
                           <details style={{ marginTop: 6 }}>
@@ -470,7 +626,7 @@ export function LiveAssistant({ isOpen, onClose, setToast }) {
             <div className="live-message-row assistant">
               <div className="live-msg-avatar"><Bot size={15} /></div>
               <div className="live-msg-bubble" style={{ color: '#88a88e', fontStyle: 'italic' }}>
-                Reasoning with workspace context...
+                Checking local memory and actions...
               </div>
             </div>
           )}
@@ -509,7 +665,7 @@ export function LiveAssistant({ isOpen, onClose, setToast }) {
           >
             {isListening ? <MicOff size={18} /> : <Mic size={18} />}
           </button>
-          <button type="submit" className="live-send-btn" disabled={!input.trim()} title="Send">
+          <button type="submit" className="live-send-btn" disabled={!input.trim() || isThinking || restoringChat} title="Send">
             <Send size={16} />
           </button>
         </form>
@@ -524,7 +680,7 @@ export function LiveAssistantTrigger({ onClick, isActive }) {
     <button
       className={`live-trigger-pill ${isActive ? 'is-active' : ''}`}
       onClick={onClick}
-      title="Open Gemini Live & ChatGPT Assistant"
+      title="Open Threadline assistant"
     >
       <span className="live-trigger-dot" />
       <Sparkles size={13} />

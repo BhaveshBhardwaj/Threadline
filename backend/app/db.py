@@ -473,6 +473,53 @@ def initialize():
                 """
             )
             version = 14
+        if version < 15:
+            db.executescript(
+                """
+                ALTER TABLE loops ADD COLUMN recurrence_rule TEXT;
+                ALTER TABLE loops ADD COLUMN request_id TEXT;
+                CREATE UNIQUE INDEX idx_loops_request_id ON loops(request_id) WHERE request_id IS NOT NULL;
+                UPDATE mcp_connectors SET status='unconfigured'
+                    WHERE name IN ('github','google_workspace','slack','filesystem','database','web_search')
+                    AND status='connected';
+                PRAGMA user_version = 15;
+                """
+            )
+            version = 15
+        if version < 16:
+            db.executescript(
+                """
+                ALTER TABLE workflow_runs ADD COLUMN approved INTEGER NOT NULL DEFAULT 0;
+                PRAGMA user_version = 16;
+                """
+            )
+            version = 16
+        if version < 17:
+            db.executescript(
+                """
+                CREATE TABLE chat_sessions (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT 'New conversation',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE chat_messages (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+                    role TEXT NOT NULL CHECK(role IN ('user','assistant')),
+                    content TEXT NOT NULL,
+                    model TEXT,
+                    action_json TEXT,
+                    request_id TEXT,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(session_id, request_id, role)
+                );
+                CREATE INDEX idx_chat_messages_session ON chat_messages(session_id, created_at);
+                CREATE INDEX idx_chat_sessions_updated ON chat_sessions(updated_at DESC);
+                PRAGMA user_version = 17;
+                """
+            )
+            version = 17
     ensure_defaults()
 
 
@@ -501,30 +548,30 @@ def ensure_defaults():
 
         # Seed default MCP Connectors
         default_connectors = [
-            ("conn_github", "github", "GitHub Connector", "app_connector", "Search code, issues, PRs, and commit history across repositories.", "connected", "{}", json.dumps([
+            ("conn_github", "github", "GitHub Connector", "app_connector", "GitHub search example. Configure a real MCP server to connect.", "unconfigured", "{}", json.dumps([
                 {"name": "github.search_issues", "description": "Search repository issues and pull requests by query", "args": {"query": "string", "repo": "string"}},
                 {"name": "github.get_repo_summary", "description": "Fetch repository status, open PRs, and branch details", "args": {"repo": "string"}},
                 {"name": "github.create_issue_draft", "description": "Draft a bug report or feature request issue", "args": {"title": "string", "body": "string"}}
             ])),
-            ("conn_gsuite", "google_workspace", "Google Workspace", "app_connector", "Search Google Docs, Sheets, Slides, and Calendar events.", "connected", "{}", json.dumps([
+            ("conn_gsuite", "google_workspace", "Google Workspace", "app_connector", "Google Workspace example. Configure a real MCP server to connect.", "unconfigured", "{}", json.dumps([
                 {"name": "gsuite.search_docs", "description": "Search Google Drive documents and notes", "args": {"query": "string"}},
                 {"name": "gsuite.read_sheet_rows", "description": "Read rows from a Google Sheet spreadsheet", "args": {"sheet_id": "string", "range": "string"}},
                 {"name": "gsuite.list_calendar_events", "description": "List upcoming Google Calendar meetings and events", "args": {"days": "integer"}}
             ])),
-            ("conn_slack", "slack", "Slack Team Hub", "app_connector", "Search channel message history and draft team announcements.", "connected", "{}", json.dumps([
+            ("conn_slack", "slack", "Slack Team Hub", "app_connector", "Slack example. Configure a real MCP server to connect.", "unconfigured", "{}", json.dumps([
                 {"name": "slack.search_messages", "description": "Search messages across Slack public and private channels", "args": {"query": "string", "channel": "string"}},
                 {"name": "slack.draft_channel_update", "description": "Draft a team standup or status announcement", "args": {"channel": "string", "topics": "string"}}
             ])),
-            ("conn_fs", "filesystem", "Local Filesystem MCP", "mcp_stdio", "Local host filesystem inspector for workspace notes, markdown, and code.", "connected", json.dumps({"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "./data"]}), json.dumps([
+            ("conn_fs", "filesystem", "Local Filesystem MCP", "mcp_stdio", "Filesystem example. Configure an allowlisted MCP server to connect.", "unconfigured", "{}", json.dumps([
                 {"name": "fs.list_directory", "description": "List files and subfolders in workspace directory", "args": {"path": "string"}},
                 {"name": "fs.read_file", "description": "Read content of local text, markdown, or JSON files", "args": {"path": "string"}},
                 {"name": "fs.search_files", "description": "Search across workspace files for matching keywords", "args": {"pattern": "string"}}
             ])),
-            ("conn_db", "database", "Database Inspector MCP", "mcp_stdio", "Direct read and schema queries across SQLite and PostgreSQL databases.", "connected", "{}", json.dumps([
+            ("conn_db", "database", "Database Inspector MCP", "mcp_stdio", "Database example. Configure a real MCP server to connect.", "unconfigured", "{}", json.dumps([
                 {"name": "db.execute_query", "description": "Execute safe read-only SQL queries against registered database", "args": {"query": "string"}},
                 {"name": "db.inspect_schema", "description": "Inspect database tables, column types, and foreign keys", "args": {"table_name": "string"}}
             ])),
-            ("conn_web", "web_search", "Web Knowledge & Search", "app_connector", "Live web search, documentation fetching, and citation retrieval.", "connected", "{}", json.dumps([
+            ("conn_web", "web_search", "Web Knowledge & Search", "app_connector", "Web search example. Configure a real MCP server to connect.", "unconfigured", "{}", json.dumps([
                 {"name": "web.search", "description": "Search the public web for real-time facts, APIs, and docs", "args": {"query": "string", "limit": "integer"}},
                 {"name": "web.fetch_url", "description": "Fetch article text and extract citations from a web page", "args": {"url": "string"}}
             ]))

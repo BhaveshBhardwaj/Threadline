@@ -1,19 +1,14 @@
-"""Hermes Agent Tool Calling Standard Adapter.
-
-Provides structured XML/JSON function calling serialization and parsing adhering to
-the Hermes Agent specification (<thought>, <tool_call>, <tool_response>), bridging
-NVIDIA Nemotron 3.5 Lightning with Threadline's 25+ MCP connectors and device primitives.
-"""
+"""Narrow Hermes-compatible tool-call parser; this is not the Hermes Agent runtime."""
 
 import json
 import re
 from typing import Any
 
-from .mcp_connectors import get_all_available_tools, execute_universal_tool
-from .device_agent import DEVICE_PRIMITIVES, execute_device_goal_engine
+from .db import connect
+from .mcp_connectors import get_all_available_tools
 
 
-HERMES_SYSTEM_PROMPT = """You are Threadline Sovereign Delegate, a local autonomous personal AI operating system.
+HERMES_SYSTEM_PROMPT = """You are Threadline's tool-call adapter.
 You have access to the following tools:
 
 <tools>
@@ -28,41 +23,61 @@ Reason about what to do next based on user intent and available tools.
 {{"name": "tool_name", "arguments": {{"arg_name": "arg_value"}}}}
 </tool_call>
 
-Always verify postconditions before confirming completion to the user."""
+Never claim a side effect completed without an execution receipt. External calls require explicit user confirmation."""
 
 
 def build_hermes_tools_manifest() -> str:
-    """Build unified tools manifest formatted for Hermes tool schemas."""
-    manifests = []
-    
-    # 1. MCP & Built-in tools
+    """Expose only local read-only tools to the Hermes-compatible parser."""
+    manifests = [
+        {
+            "type": "function",
+            "function": {
+                "name": "memory.open_loops",
+                "description": "Read the user's current open commitments from local Threadline memory.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": False,
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "source.list",
+                "description": "List imported source titles and metadata without reading their contents.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": False,
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "source.get",
+                "description": "Read a short preview of one imported source by its Threadline source ID.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"source_id": {"type": "string"}},
+                    "required": ["source_id"],
+                    "additionalProperties": False,
+                }
+            }
+        },
+    ]
     for tool in get_all_available_tools():
+        if tool.get("category") != "mcp_connector" or tool.get("annotations", {}).get("readOnlyHint") is not True:
+            continue
         manifests.append({
             "type": "function",
             "function": {
                 "name": tool["name"],
-                "description": tool["description"],
-                "parameters": {
-                    "type": "object",
-                    "properties": tool.get("args", {}),
-                }
-            }
+                "description": tool.get("description", "Read-only MCP tool"),
+                "parameters": tool.get("input_schema", {"type": "object", "properties": {}}),
+            },
         })
-        
-    # 2. Device primitives
-    for dname, dinfo in DEVICE_PRIMITIVES.items():
-        manifests.append({
-            "type": "function",
-            "function": {
-                "name": dname,
-                "description": f"[{dinfo['rung']}] {dinfo['description']}",
-                "parameters": {
-                    "type": "object",
-                    "properties": dinfo.get("args", {}),
-                }
-            }
-        })
-        
     return json.dumps(manifests, indent=2)
 
 
@@ -99,19 +114,55 @@ def format_hermes_tool_response(tool_name: str, result: Any) -> str:
 
 
 def execute_hermes_tool_call(tool_call: dict[str, Any]) -> dict[str, Any]:
-    """Execute a parsed Hermes tool call across device primitives or universal MCP tools."""
+    """Run a single allowlisted, local read-only tool; reject everything else."""
     name = tool_call.get("name", "")
     args = tool_call.get("arguments", {})
+    if not isinstance(args, dict):
+        return {"success": False, "message": "Tool arguments must be a JSON object."}
 
-    if name.startswith("device."):
-        # Route to computer-use device engine
-        return execute_device_goal_engine(
-            goal=f"Execute {name}",
-            task_category="auto",
-            params=args,
-            autonomy_level=1
-        )
-    else:
-        # Route to universal MCP connector engine
-        return execute_universal_tool(tool_name=name, args=args, caller="hermes_agent")
+    if name == "memory.open_loops" and not args:
+        with connect() as db:
+            rows = db.execute(
+                "SELECT id,title,kind,due_at,confidence FROM loops WHERE status='open' "
+                "ORDER BY due_at IS NULL,due_at LIMIT 100"
+            ).fetchall()
+        items = [dict(row) for row in rows]
+        return {"success": True, "tool_name": name, "result": {"loops": items},
+                "message": f"Read {len(items)} open commitment(s) from local memory."}
+
+    if name == "source.list" and not args:
+        with connect() as db:
+            rows = db.execute(
+                "SELECT id,filename,kind,title,created_at,scanned FROM sources "
+                "ORDER BY created_at DESC LIMIT 100"
+            ).fetchall()
+        items = [dict(row) for row in rows]
+        return {"success": True, "tool_name": name, "result": {"sources": items},
+                "message": f"Listed {len(items)} imported source(s); source contents were not read."}
+
+    if name == "source.get" and set(args) == {"source_id"} and isinstance(args["source_id"], str):
+        with connect() as db:
+            row = db.execute(
+                "SELECT id,filename,kind,title,content,created_at FROM sources WHERE id=?",
+                (args["source_id"],),
+            ).fetchone()
+        if not row:
+            return {"success": False, "tool_name": name, "message": "Source not found."}
+        result = dict(row)
+        result["preview"] = re.sub(r"\s+", " ", result.pop("content")).strip()[:600]
+        return {"success": True, "tool_name": name, "result": result,
+                "message": f"Read a short preview of '{result['title']}'."}
+
+    matching_tools = [tool for tool in get_all_available_tools()
+                      if tool.get("name") == name and tool.get("category") == "mcp_connector"
+                      and tool.get("annotations", {}).get("readOnlyHint") is True]
+    if len(matching_tools) == 1:
+        tool = matching_tools[0]
+        return {"success": False, "approval_required": True, "tool_name": name,
+                "connector_id": tool["connector_id"], "connector_name": tool["connector_name"],
+                "args": args,
+                "message": f"Review the arguments before sending this request to {tool['connector_name']}."}
+
+    return {"success": False, "tool_name": name,
+            "message": "That tool is not available through the read-only Hermes-compatible interface."}
 

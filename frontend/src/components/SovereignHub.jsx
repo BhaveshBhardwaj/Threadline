@@ -108,14 +108,20 @@ export function SovereignHub({ setToast, defaultTab = 'overview' }) {
   // Pillar 6: Universal MCP & App Connectors Studio
   const [connectors, setConnectors] = useState([]);
   const [allTools, setAllTools] = useState([]);
-  const [selectedToolForRun, setSelectedToolForRun] = useState('github.search_issues');
-  const [toolArgsJson, setToolArgsJson] = useState('{\n  "query": "timeout",\n  "repo": "nvidia/nemotron"\n}');
+  const [selectedToolForRun, setSelectedToolForRun] = useState('memory.open_loops');
+  const [selectedConnectorId, setSelectedConnectorId] = useState(null);
+  const [toolArgsJson, setToolArgsJson] = useState('{}');
   const [toolRunOutput, setToolRunOutput] = useState(null);
   const [isToolRunning, setIsToolRunning] = useState(false);
+  const [confirmToolCall, setConfirmToolCall] = useState(false);
   const [newConnName, setNewConnName] = useState('');
   const [newConnDisplayName, setNewConnDisplayName] = useState('');
-  const [newConnKind, setNewConnKind] = useState('mcp_stdio');
+  const [newConnKind, setNewConnKind] = useState('mcp_streamable_http');
   const [newConnDesc, setNewConnDesc] = useState('');
+  const [newConnConfig, setNewConnConfig] = useState('{\n  "url": "https://your-mcp-server.example/mcp",\n  "headers_env": {}\n}');
+  const activeMcpConnectors = connectors.filter(c => c.kind?.startsWith('mcp_') && c.status === 'connected' && c.enabled);
+  const activeMcpTools = allTools.filter(tool => tool.category === 'mcp_connector' && tool.enabled);
+  const localTools = allTools.filter(tool => tool.category === 'built_in' && tool.enabled);
   // Pillar 8: Dreams, Proves & Earns Substrate
   const [dreamReport, setDreamReport] = useState(null);
   const [isDreaming, setIsDreaming] = useState(false);
@@ -168,8 +174,6 @@ export function SovereignHub({ setToast, defaultTab = 'overview' }) {
         api('/dreaming/latest').catch(() => null),
         api('/privacy/chain').catch(() => []),
         api('/chaos/latest').catch(() => null),
-        api('/connectors').catch(() => []),
-        api('/connectors/all_tools').catch(() => ({ tools: [] })),
       ]);
 
       setApprenticeStatus(appr);
@@ -494,8 +498,11 @@ export function SovereignHub({ setToast, defaultTab = 'overview' }) {
   // Pillar 6: Connectors Handlers
   const handleToggleConnector = async (id) => {
     try {
-      const res = await post(`/connectors/${id}/toggle`);
-      setToast(res.message);
+      const connector = connectors.find(c => c.id === id);
+      const res = connector?.status === 'connected'
+        ? await post(`/connectors/${id}/toggle`)
+        : await post(`/connectors/${id}/probe`);
+      setToast(res.status === 'connected' ? 'MCP handshake succeeded; tools were refreshed.' : res.enabled ? 'Connector enabled.' : 'Connector disabled.');
       await refreshAll(true);
     } catch (e) {
       setToast(e.message);
@@ -516,8 +523,10 @@ export function SovereignHub({ setToast, defaultTab = 'overview' }) {
       }
       const res = await post('/connectors/call_tool', {
         tool_name: selectedToolForRun,
+        connector_id: selectedConnectorId,
         args: parsedArgs,
         source_caller: 'mcp_studio',
+        confirmed: confirmToolCall,
       });
       setToolRunOutput(res);
       setToast(`Executed ${selectedToolForRun} successfully`);
@@ -533,15 +542,17 @@ export function SovereignHub({ setToast, defaultTab = 'overview' }) {
     e.preventDefault();
     if (!newConnName || !newConnDisplayName) return;
     try {
+      let parsedConfig;
+      try { parsedConfig = JSON.parse(newConnConfig); }
+      catch (err) { throw new Error(`Connector config must be valid JSON: ${err.message}`); }
       await post('/connectors', {
-        name: newConnName.toLowerCase().replace(/[^a-z0-9_-]/g, '_'),
+        name: newConnName.toLowerCase().replace(/[^a-z0-9_.-]/g, '_'),
         display_name: newConnDisplayName,
         kind: newConnKind,
         description: newConnDesc || `Custom ${newConnDisplayName} connector`,
-        config: {},
-        tools: [],
+        config: parsedConfig,
       });
-      setToast(`Registered connector: ${newConnDisplayName}`);
+      setToast(`MCP handshake succeeded for ${newConnDisplayName}. Tools were discovered and saved.`);
       setNewConnName('');
       setNewConnDisplayName('');
       setNewConnDesc('');
@@ -551,8 +562,13 @@ export function SovereignHub({ setToast, defaultTab = 'overview' }) {
     }
   };
 
-  const handleSelectToolSample = (toolName) => {
+  const handleSelectToolSample = (toolValue) => {
+    const splitAt = toolValue.indexOf('::');
+    const connectorId = splitAt >= 0 ? toolValue.slice(0, splitAt) : null;
+    const toolName = splitAt >= 0 ? toolValue.slice(splitAt + 2) : toolValue;
+    setSelectedConnectorId(connectorId);
     setSelectedToolForRun(toolName);
+    setConfirmToolCall(false);
     const sampleArgsMap = {
       'github.search_issues': '{\n  "query": "timeout",\n  "repo": "nvidia/nemotron"\n}',
       'github.get_repo_summary': '{\n  "repo": "nvidia/nemotron"\n}',
@@ -571,7 +587,9 @@ export function SovereignHub({ setToast, defaultTab = 'overview' }) {
       'draft.follow_up': '{\n  "source_preview": "Product architecture discussion"\n}',
       'calendar.export': '{}',
     };
-    setToolArgsJson(sampleArgsMap[toolName] || '{\n  "arg": "value"\n}');
+    const manifest = allTools.find(t => t.name === toolName && (!connectorId || t.connector_id === connectorId));
+    const schemaSample = Object.fromEntries(Object.entries(manifest?.args || {}).map(([key, type]) => [key, type === 'string' ? '' : type === 'integer' ? 1 : type === 'boolean' ? false : {}]));
+    setToolArgsJson(sampleArgsMap[toolName] || JSON.stringify(schemaSample, null, 2));
     setToolRunOutput(null);
   };
 
@@ -588,7 +606,7 @@ export function SovereignHub({ setToast, defaultTab = 'overview' }) {
             <Cpu size={24} strokeWidth={2.2} />
           </div>
           <div className="hud-title-block">
-            <h2>Sovereign Delegate · AGI Operating System</h2>
+            <h2>Threadline Agent Lab · prototypes</h2>
             <p>
               Universal OS Perception · Conformal Risk Bounds (α = {riskBudgetAlpha}) · Self-Programming Runtime
             </p>
@@ -614,7 +632,7 @@ export function SovereignHub({ setToast, defaultTab = 'overview' }) {
           onClick={() => setActiveTab('overview')}
         >
           <Layers size={14} />
-          <span>AGI Core Matrix</span>
+          <span>Agent capability prototypes</span>
         </button>
         <button
           className={`sovereign-tab ${activeTab === 'apprenticeship' ? 'active' : ''}`}
@@ -1033,7 +1051,7 @@ export function SovereignHub({ setToast, defaultTab = 'overview' }) {
           <section className="sovereign-card">
             <div className="panel-head">
               <div>
-                <div className="eyebrow">PILLAR 2: PROVABLE AUTONOMY</div>
+                <div className="eyebrow">EXPERIMENTAL AUTONOMY CONTROLS</div>
                 <h2>Finite-Sample Conformal Risk Control (CRC)</h2>
               </div>
               <span className="local-tag"><Scale size={13} /> Statistical Guarantees</span>
@@ -1652,18 +1670,17 @@ export function SovereignHub({ setToast, defaultTab = 'overview' }) {
                 <h2>Connected MCP Servers & Tools Studio</h2>
               </div>
               <span className="local-tag">
-                <Link2 size={13} /> {connectors.length} Connected · {allTools.length} Tools Live
+                <Link2 size={13} /> {activeMcpConnectors.length} Verified MCP · {activeMcpTools.length} MCP tools · {localTools.length} local tools
               </span>
             </div>
             <p className="section-intro">
-              The Sovereign Substrate unifies Model Context Protocol (MCP) servers, third-party app connectors,
-              built-in workflow tools, and runtime-synthesized tools into a single sandbox execution substrate.
+              Built-in local tools are ready without an account connection. External app examples are placeholders; an MCP server only counts as connected after its real handshake succeeds. OAuth integrations are not bundled.
             </p>
 
             {/* Active Connectors Grid */}
             <div style={{ marginTop: 14 }}>
               <div className="eyebrow" style={{ marginBottom: 8 }}>
-                ACTIVE EXTERNAL CONNECTORS & MCP SERVERS ({connectors.length})
+                VERIFIED EXTERNAL MCP SERVERS ({activeMcpConnectors.length}) · CONNECTOR EXAMPLES ({connectors.filter(c => c.kind === 'app_connector').length})
               </div>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 10 }}>
                 {connectors.map((c) => (
@@ -1673,8 +1690,8 @@ export function SovereignHub({ setToast, defaultTab = 'overview' }) {
                       padding: 12,
                       border: '1px solid #dce4da',
                       borderRadius: 8,
-                      background: c.enabled ? '#ffffff' : '#f5f7f4',
-                      opacity: c.enabled ? 1 : 0.65,
+                      background: c.enabled && c.status === 'connected' ? '#ffffff' : '#f5f7f4',
+                      opacity: c.enabled && c.status === 'connected' ? 1 : 0.75,
                       display: 'flex',
                       flexDirection: 'column',
                       justifyContent: 'space-between',
@@ -1688,11 +1705,11 @@ export function SovereignHub({ setToast, defaultTab = 'overview' }) {
                             font: '600 8px var(--mono)',
                             padding: '2px 6px',
                             borderRadius: 4,
-                            background: c.enabled ? '#dcf3de' : '#ecefe9',
-                            color: c.enabled ? '#22602e' : '#687768',
+                            background: c.status === 'connected' && c.enabled ? '#dcf3de' : '#ecefe9',
+                            color: c.status === 'connected' && c.enabled ? '#22602e' : '#687768',
                           }}
                         >
-                          {c.enabled ? 'ACTIVE' : 'DISABLED'}
+                          {c.status === 'connected' && c.enabled ? 'HANDSHAKEN · ACTIVE' : c.status === 'connected' ? 'HANDSHAKEN · DISABLED' : 'NOT CONNECTED'}
                         </span>
                       </div>
                       <p style={{ fontSize: 9, color: '#5b695a', margin: '6px 0 10px', lineHeight: 1.4 }}>
@@ -1720,10 +1737,11 @@ export function SovereignHub({ setToast, defaultTab = 'overview' }) {
                       <span style={{ fontSize: 8, color: '#7a8a79', fontStyle: 'italic' }}>Kind: {c.kind}</span>
                       <button
                         className="button button-soft"
-                        onClick={() => handleToggleConnector(c.id)}
+                        onClick={() => c.kind === 'app_connector' ? setToast('This is an example connector card, not a live MCP server. Register its actual MCP server below.') : handleToggleConnector(c.id)}
+                        disabled={c.kind === 'app_connector'}
                         style={{ fontSize: 9, padding: '3px 8px' }}
                       >
-                        {c.enabled ? 'Disable' : 'Enable'}
+                        {c.kind === 'app_connector' ? 'Example only' : c.status === 'connected' ? (c.enabled ? 'Disable' : 'Enable') : 'Probe connection'}
                       </button>
                     </div>
                   </div>
@@ -1764,14 +1782,14 @@ export function SovereignHub({ setToast, defaultTab = 'overview' }) {
                       background: '#ffffff',
                     }}
                   >
-                    <optgroup label="MCP Connectors (GitHub, GSuite, Slack, FS, DB, Web)">
-                      {allTools.filter((t) => t.category === 'mcp_connector').map((t) => (
-                        <option key={t.name} value={t.name}>
+                    <optgroup label="Handshaken MCP server tools">
+                      {allTools.filter((t) => t.category === 'mcp_connector' && t.enabled).map((t) => (
+                        <option key={t.name} value={`${t.connector_id}::${t.name}`}>
                           {t.name} — {t.connector_name}
                         </option>
                       ))}
                     </optgroup>
-                    <optgroup label="Synthesized Tools (Pillar 4)">
+                    <optgroup label="Synthesized Tools (local prototypes)">
                       {allTools.filter((t) => t.category === 'synthesized').map((t) => (
                         <option key={t.name} value={t.name}>
                           {t.name} (Custom Synthesized)
@@ -1808,11 +1826,18 @@ export function SovereignHub({ setToast, defaultTab = 'overview' }) {
                     />
                   </div>
 
+                  {selectedConnectorId && (
+                    <label style={{ display: 'flex', gap: 6, alignItems: 'flex-start', marginTop: 8, fontSize: 9, color: '#364638' }}>
+                      <input type="checkbox" checked={confirmToolCall} onChange={event => setConfirmToolCall(event.target.checked)} />
+                      I reviewed these arguments and approve sending them to the selected MCP server.
+                    </label>
+                  )}
+
                   <div style={{ marginTop: 10, display: 'flex', gap: 6 }}>
                     <button
                       className="button button-primary"
                       onClick={handleRunToolTest}
-                      disabled={isToolRunning}
+                      disabled={isToolRunning || (selectedConnectorId && !confirmToolCall)}
                       style={{ fontSize: 10 }}
                     >
                       <Play size={12} /> {isToolRunning ? 'Executing...' : 'Run Tool'}
@@ -1886,20 +1911,17 @@ export function SovereignHub({ setToast, defaultTab = 'overview' }) {
                   onChange={(e) => setNewConnKind(e.target.value)}
                   style={{ padding: 6, borderRadius: 5, border: '1px solid #dce2d9', fontSize: 10 }}
                 >
-                  <option value="mcp_stdio">mcp_stdio</option>
-                  <option value="mcp_sse">mcp_sse</option>
-                  <option value="app_connector">app_connector</option>
+                  <option value="mcp_streamable_http">MCP Streamable HTTP</option>
+                  <option value="mcp_stdio">MCP stdio (allowlisted command)</option>
+                  <option value="mcp_sse">Legacy MCP SSE</option>
                 </select>
-                <input
-                  placeholder="Description..."
-                  value={newConnDesc}
-                  onChange={(e) => setNewConnDesc(e.target.value)}
-                  style={{ padding: 6, borderRadius: 5, border: '1px solid #dce2d9', fontSize: 10 }}
-                />
                 <button type="submit" className="button button-primary" style={{ fontSize: 9 }}>
                   <Plus size={11} /> Register
                 </button>
               </form>
+              <label style={{ display: 'block', marginTop: 8, fontSize: 9, color: '#627062' }}>MCP config JSON (credentials must be environment variable references; remote servers require HTTPS)</label>
+              <textarea rows={4} value={newConnConfig} onChange={event => setNewConnConfig(event.target.value)} style={{ width: '100%', marginTop: 4, padding: 8, font: '9px var(--mono)', border: '1px solid #dce2d9', borderRadius: 5 }} />
+              <input placeholder="Description (optional)" value={newConnDesc} onChange={event => setNewConnDesc(event.target.value)} style={{ width: '100%', marginTop: 6, padding: 6, borderRadius: 5, border: '1px solid #dce2d9', fontSize: 10 }} />
             </div>
           </section>
 
@@ -2301,7 +2323,7 @@ export function SovereignHub({ setToast, defaultTab = 'overview' }) {
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
                 <div>
                   <h3 style={{ margin: 0, fontSize: 15, color: '#eef8ef' }}>Overnight Dream Engine</h3>
-                  <small style={{ color: '#88a88c' }}>Simulates always-on Nebius Serverless nightly consolidation</small>
+                  <small style={{ color: '#88a88c' }}>Local heuristic consolidation prototype; no scheduled Nebius job</small>
                 </div>
                 <button
                   className="button button-primary"
