@@ -8,6 +8,7 @@ WhatsApp, a calendar provider, a game, or any other external service.
 """
 
 import asyncio
+import datetime as dt
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,6 +22,13 @@ from backend.app import api, config, db, main, mcp_connectors, worker, workflows
 async def _idle_worker(stop_event):
     """Avoid filesystem watching/scheduled side effects in isolated API tests."""
     await stop_event.wait()
+
+
+def next_monthly_date(day):
+    today = dt.date.today()
+    if today.day > day:
+        today = today.replace(day=1) + dt.timedelta(days=31)
+    return today.replace(day=day).isoformat()
 
 
 class ThreadlineAcceptanceTests(unittest.TestCase):
@@ -376,7 +384,8 @@ class ThreadlineAcceptanceTests(unittest.TestCase):
         self.assertEqual(original["recurrence_rule"], "FREQ=MONTHLY;BYMONTHDAY=15")
 
         lookup = self.post_chat("when will i go on walk?", offer["session_id"])
-        self.assertIn("2026-11-15", lookup["reply"])
+        self.assertIn(original["due_at"], lookup["reply"])
+        self.assertTrue(original["due_at"].startswith(next_monthly_date(15)), original["due_at"])
         changed = self.post_chat("change 15 to 20", offer["session_id"])
         result = changed["action_executed"]
         self.assertEqual(result["type"], "loop_updated")
